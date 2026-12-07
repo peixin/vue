@@ -26,12 +26,14 @@ export function normalizeStyle(
 
 const listDelimiterRE = /;(?![^(]*\))/g
 const propertyDelimiterRE = /:([^]+)/
-const styleCommentRE = /\/\*[^]*?\*\//g
+// Match strings and escapes first to preserve comment-like text in CSS values.
+const styleCommentRE =
+  /"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|\\[^]|\/\*[^]*?\*\//g
 
 export function parseStringStyle(cssText: string): NormalizedStyle {
   const ret: NormalizedStyle = {}
   cssText
-    .replace(styleCommentRE, '')
+    .replace(styleCommentRE, match => (match.startsWith('/*') ? '' : match))
     .split(listDelimiterRE)
     .forEach(item => {
       if (item) {
@@ -42,17 +44,24 @@ export function parseStringStyle(cssText: string): NormalizedStyle {
   return ret
 }
 
+// hyphenate() does not add a dash before the first letter, so camelCase
+// vendor-prefixed keys (e.g. WebkitLineClamp, msTransform) need it restored
+const vendorPrefixRE = /^(?:webkit|moz|ms)-/
+
 export function stringifyStyle(
   styles: NormalizedStyle | string | undefined,
 ): string {
+  if (!styles) return ''
+  if (isString(styles)) return styles
+
   let ret = ''
-  if (!styles || isString(styles)) {
-    return ret
-  }
   for (const key in styles) {
     const value = styles[key]
     if (isString(value) || typeof value === 'number') {
-      const normalizedKey = key.startsWith(`--`) ? key : hyphenate(key)
+      let normalizedKey = key.startsWith(`--`) ? key : hyphenate(key)
+      if (vendorPrefixRE.test(normalizedKey)) {
+        normalizedKey = `-${normalizedKey}`
+      }
       // only render valid values
       ret += `${normalizedKey}:${value};`
     }
@@ -81,7 +90,9 @@ export function normalizeClass(value: unknown): string {
   return res.trim()
 }
 
-export function normalizeProps(props: Record<string, any> | null) {
+export function normalizeProps(
+  props: Record<string, any> | null,
+): Record<string, any> | null {
   if (!props) return null
   let { class: klass, style } = props
   if (klass && !isString(klass)) {

@@ -5,17 +5,22 @@ import {
   defineComponent,
   getCurrentInstance,
   nextTick,
+  onErrorCaptured,
+  onWatcherCleanup,
   reactive,
   ref,
   watch,
   watchEffect,
+  withAsyncContext,
 } from '../src/index'
 import {
+  Suspense,
   type TestElement,
   createApp,
   h,
   nodeOps,
   onMounted,
+  onUnmounted,
   render,
   serializeInner,
   watchPostEffect,
@@ -29,13 +34,13 @@ import {
   TrackOpTypes,
   TriggerOpTypes,
   effectScope,
+  onScopeDispose,
   shallowReactive,
   shallowRef,
   toRef,
   triggerRef,
 } from '@vue/reactivity'
-
-// reference: https://vue-composition-api-rfc.netlify.com/api.html#watch
+import { renderToString } from '@vue/server-renderer'
 
 describe('api: watch', () => {
   it('effect', async () => {
@@ -310,6 +315,13 @@ describe('api: watch', () => {
     expect(called).toBe(true)
   })
 
+  it('watching empty multiple sources with immediate: true', () => {
+    const spy = vi.fn()
+    watch([], spy, { immediate: true })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(spy).toHaveBeenCalledWith([], [], expect.any(Function))
+  })
+
   it('watching multiple sources: readonly array', async () => {
     const state = reactive({ count: 1 })
     const status = ref(false)
@@ -370,6 +382,43 @@ describe('api: watch', () => {
     await nextTick()
     // should not update
     expect(dummy).toBe(0)
+  })
+
+  it('stopping the watcher (SSR)', async () => {
+    let dummy = 0
+    const count = ref<number>(1)
+    const captureValue = (value: number) => {
+      dummy = value
+    }
+    const watchCallback = vi.fn(newValue => {
+      captureValue(newValue)
+    })
+    const Comp = defineComponent({
+      created() {
+        const getter = () => this.count
+        captureValue(getter()) // sets dummy to 1
+        const stop = this.$watch(getter, watchCallback)
+        stop()
+        this.count = 2 // shouldn't trigger side effect
+      },
+      render() {
+        return h('div', this.count)
+      },
+      setup() {
+        return { count }
+      },
+    })
+    let html
+    html = await renderToString(h(Comp))
+    // should not throw here
+    expect(html).toBe(`<div>2</div>`)
+    expect(watchCallback).not.toHaveBeenCalled()
+    expect(dummy).toBe(1)
+    await nextTick()
+    count.value = 3 // shouldn't trigger side effect
+    await nextTick()
+    expect(watchCallback).not.toHaveBeenCalled()
+    expect(dummy).toBe(1)
   })
 
   it('stopping the watcher (with source)', async () => {
@@ -433,6 +482,35 @@ describe('api: watch', () => {
 
     stop()
     expect(cleanup).toHaveBeenCalledTimes(2)
+  })
+
+  it('onWatcherCleanup', async () => {
+    const count = ref(0)
+    const cleanupEffect = vi.fn()
+    const cleanupWatch = vi.fn()
+
+    const stopEffect = watchEffect(() => {
+      onWatcherCleanup(cleanupEffect)
+      count.value
+    })
+    const stopWatch = watch(count, () => {
+      onWatcherCleanup(cleanupWatch)
+    })
+
+    count.value++
+    await nextTick()
+    expect(cleanupEffect).toHaveBeenCalledTimes(1)
+    expect(cleanupWatch).toHaveBeenCalledTimes(0)
+
+    count.value++
+    await nextTick()
+    expect(cleanupEffect).toHaveBeenCalledTimes(2)
+    expect(cleanupWatch).toHaveBeenCalledTimes(1)
+
+    stopEffect()
+    expect(cleanupEffect).toHaveBeenCalledTimes(3)
+    stopWatch()
+    expect(cleanupWatch).toHaveBeenCalledTimes(2)
   })
 
   it('flush timing: pre (default)', async () => {
@@ -1273,7 +1351,7 @@ describe('api: watch', () => {
     await nextTick()
     await nextTick()
 
-    expect(instance!.scope.effects[0].active).toBe(false)
+    expect(instance!.scope.effects.length).toBe(0)
   })
 
   test('this.$watch should pass `this.proxy` to watch source as the first argument ', () => {
@@ -1292,7 +1370,7 @@ describe('api: watch', () => {
     createApp(Comp).mount(root)
 
     expect(instance).toBeDefined()
-    expect(source.mock.calls.some(args => args.includes(instance)))
+    expect(source.mock.calls.some(args => args.includes(instance))).toBe(true)
   })
 
   test('should not leak `this.proxy` to setup()', () => {
@@ -1323,6 +1401,47 @@ describe('api: watch', () => {
       watch: {
         a() {
           b.value
+        },
+      },
+      render() {
+        return h('div', this.a)
+      },
+    })
+
+    const Parent = defineComponent({
+      render() {
+        return h(Child, { a: a.value })
+      },
+    })
+
+    const root = nodeOps.createElement('div')
+    createApp(Parent).mount(root)
+
+    a.value++
+    await nextTick()
+    expect(updated).toHaveBeenCalledTimes(1)
+
+    b.value++
+    await nextTick()
+    // should not track b as dependency of Child
+    expect(updated).toHaveBeenCalledTimes(1)
+  })
+
+  // #5009
+  test('sync watcher callbacks should not track dependencies', async () => {
+    const a = ref(0)
+    const b = ref(0)
+    const updated = vi.fn()
+
+    const Child = defineComponent({
+      props: ['a'],
+      updated,
+      watch: {
+        a: {
+          handler() {
+            b.value
+          },
+          flush: 'sync',
         },
       },
       render() {
@@ -1527,9 +1646,266 @@ describe('api: watch', () => {
 
     num.value++
     await nextTick()
-    // would not be calld when value>1
+    // would not be called when value>1
     expect(spy1).toHaveBeenCalledTimes(1)
     expect(spy2).toHaveBeenCalledTimes(1)
+  })
+
+  it('watching reactive depth', async () => {
+    const state = reactive({
+      a: {
+        b: {
+          c: {
+            d: {
+              e: 1,
+            },
+          },
+        },
+      },
+    })
+
+    const cb = vi.fn()
+
+    watch(state, cb, { deep: 2 })
+
+    state.a.b = { c: { d: { e: 2 } } }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+
+    state.a.b.c = { d: { e: 3 } }
+
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+
+    state.a.b = { c: { d: { e: 4 } } }
+
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(2)
+  })
+
+  it('watching ref depth', async () => {
+    const state = ref({
+      a: {
+        b: 2,
+      },
+    })
+
+    const cb = vi.fn()
+
+    watch(state, cb, { deep: 1 })
+
+    state.value.a.b = 3
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(0)
+
+    state.value.a = { b: 3 }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+  })
+
+  it('watching array depth', async () => {
+    const arr = ref([
+      {
+        a: {
+          b: 2,
+        },
+      },
+      {
+        a: {
+          b: 3,
+        },
+      },
+    ])
+    const cb = vi.fn()
+    watch(arr, cb, { deep: 2 })
+
+    arr.value[0].a.b = 3
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(0)
+
+    arr.value[0].a = { b: 3 }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+
+    arr.value[1].a = { b: 4 }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(2)
+
+    arr.value.push({ a: { b: 5 } })
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(3)
+
+    arr.value.pop()
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(4)
+  })
+
+  it('watching multiple sources depth', async () => {
+    const state = reactive({ a: { b: 1 } })
+    const r = ref({ a: { b: 1 } })
+    const g = ref({ a: { b: 1 } })
+    const cb = vi.fn()
+    watch([state, r, () => g.value], cb, { deep: 1 })
+
+    state.a.b = 2
+    r.value.a.b = 2
+    g.value.a.b = 2
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(0)
+
+    state.a = { b: 3 }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+
+    r.value.a = { b: 3 }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(2)
+
+    g.value.a = { b: 3 }
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(3)
+  })
+
+  test('watching the same object at different depths', async () => {
+    const arr1: any[] = reactive([[[{ foo: {} }]]])
+    const arr2 = arr1[0]
+    const arr3 = arr2[0]
+    const obj = arr3[0]
+    arr1.push(arr3)
+
+    const cb1 = vi.fn()
+    const cb2 = vi.fn()
+    const cb3 = vi.fn()
+    const cb4 = vi.fn()
+    watch(arr1, cb1, { deep: 1 })
+    watch(arr1, cb2, { deep: 2 })
+    watch(arr1, cb3, { deep: 3 })
+    watch(arr1, cb4, { deep: 4 })
+
+    await nextTick()
+    expect(cb1).toHaveBeenCalledTimes(0)
+    expect(cb2).toHaveBeenCalledTimes(0)
+    expect(cb3).toHaveBeenCalledTimes(0)
+    expect(cb4).toHaveBeenCalledTimes(0)
+
+    obj.foo = {}
+    await nextTick()
+    expect(cb1).toHaveBeenCalledTimes(0)
+    expect(cb2).toHaveBeenCalledTimes(0)
+    expect(cb3).toHaveBeenCalledTimes(1)
+    expect(cb4).toHaveBeenCalledTimes(1)
+
+    obj.foo.bar = 1
+    await nextTick()
+    expect(cb1).toHaveBeenCalledTimes(0)
+    expect(cb2).toHaveBeenCalledTimes(0)
+    expect(cb3).toHaveBeenCalledTimes(1)
+    expect(cb4).toHaveBeenCalledTimes(2)
+
+    arr3.push(obj.foo)
+    await nextTick()
+    expect(cb1).toHaveBeenCalledTimes(0)
+    expect(cb2).toHaveBeenCalledTimes(1)
+    expect(cb3).toHaveBeenCalledTimes(2)
+    expect(cb4).toHaveBeenCalledTimes(3)
+
+    obj.foo.bar = 2
+    await nextTick()
+    expect(cb1).toHaveBeenCalledTimes(0)
+    expect(cb2).toHaveBeenCalledTimes(1)
+    expect(cb3).toHaveBeenCalledTimes(3)
+    expect(cb4).toHaveBeenCalledTimes(4)
+  })
+
+  test('pause / resume', async () => {
+    const count = ref(0)
+    const cb = vi.fn()
+    const { pause, resume } = watch(count, cb)
+
+    count.value++
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+    expect(cb).toHaveBeenLastCalledWith(1, 0, expect.any(Function))
+
+    pause()
+    count.value++
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(1)
+    expect(cb).toHaveBeenLastCalledWith(1, 0, expect.any(Function))
+
+    resume()
+    count.value++
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(2)
+    expect(cb).toHaveBeenLastCalledWith(3, 1, expect.any(Function))
+
+    count.value++
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(3)
+    expect(cb).toHaveBeenLastCalledWith(4, 3, expect.any(Function))
+
+    pause()
+    count.value++
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(3)
+    expect(cb).toHaveBeenLastCalledWith(4, 3, expect.any(Function))
+
+    resume()
+    await nextTick()
+    expect(cb).toHaveBeenCalledTimes(4)
+    expect(cb).toHaveBeenLastCalledWith(5, 4, expect.any(Function))
+  })
+
+  it('shallowReactive', async () => {
+    const state = shallowReactive({
+      msg: ref('hello'),
+      foo: {
+        a: ref(1),
+        b: 2,
+      },
+      bar: 'bar',
+    })
+
+    const spy = vi.fn()
+
+    watch(state, spy)
+
+    state.msg.value = 'hi'
+    await nextTick()
+    expect(spy).not.toHaveBeenCalled()
+
+    state.bar = 'bar2'
+    await nextTick()
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    state.foo.a.value++
+    state.foo.b++
+    await nextTick()
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    state.bar = 'bar3'
+    await nextTick()
+    expect(spy).toHaveBeenCalledTimes(2)
+  })
+  it('watching reactive with deep: false', async () => {
+    const state = reactive({
+      foo: {
+        a: 2,
+      },
+      bar: 'bar',
+    })
+
+    const spy = vi.fn()
+
+    watch(state, spy, { deep: false })
+
+    state.foo.a++
+    await nextTick()
+    expect(spy).toHaveBeenCalledTimes(0)
+
+    state.bar = 'bar2'
+    await nextTick()
+    expect(spy).toHaveBeenCalledTimes(1)
   })
 
   test("effect should be removed from scope's effects after it is stopped", () => {
@@ -1561,6 +1937,53 @@ describe('api: watch', () => {
     expect(scope.effects.length).toBe(1)
     unwatch!()
     expect(scope.effects.length).toBe(0)
+
+    scope.run(() => {
+      watch(num, () => {}, { once: true, immediate: true })
+    })
+    expect(scope.effects.length).toBe(0)
+  })
+
+  // simplified case of VueUse syncRef
+  test('sync watcher should not be batched', () => {
+    const a = ref(0)
+    const b = ref(0)
+    let pauseB = false
+    watch(
+      a,
+      () => {
+        pauseB = true
+        b.value = a.value + 1
+        pauseB = false
+      },
+      { flush: 'sync' },
+    )
+    watch(
+      b,
+      () => {
+        if (!pauseB) {
+          throw new Error('should not be called')
+        }
+      },
+      { flush: 'sync' },
+    )
+
+    a.value = 1
+    expect(b.value).toBe(2)
+  })
+
+  test('watchEffect should not fire on computed deps that did not change', async () => {
+    const a = ref(0)
+    const c = computed(() => a.value % 2)
+    const spy = vi.fn()
+    watchEffect(() => {
+      spy()
+      c.value
+    })
+    expect(spy).toHaveBeenCalledTimes(1)
+    a.value += 2
+    await nextTick()
+    expect(spy).toHaveBeenCalledTimes(1)
   })
 
   test('circular reference', async () => {
@@ -1578,4 +2001,388 @@ describe('api: watch', () => {
     expect(spy).toHaveBeenCalledTimes(1)
     expect(foo.value.a).toBe(2)
   })
+
+  test('watch immediate error in effect scope should be caught by onErrorCaptured', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    warn.mockImplementation(() => {})
+    const ERROR_IN_SCOPE = 'ERROR_IN_SCOPE'
+    const ERROR_OUT_SCOPE = 'ERROR_OUT_SCOPE'
+
+    const errors = ref<string[]>([])
+    const Comp = {
+      setup() {
+        const trigger = ref(0)
+
+        effectScope(true).run(() => {
+          watch(
+            trigger,
+            () => {
+              throw new Error(ERROR_IN_SCOPE)
+            },
+            { immediate: true },
+          )
+        })
+
+        watchEffect(() => {
+          throw new Error(ERROR_OUT_SCOPE)
+        })
+
+        return () => ''
+      },
+    }
+
+    const root = nodeOps.createElement('div')
+    render(
+      h(
+        {
+          setup(_, { slots }) {
+            onErrorCaptured(e => {
+              errors.value.push(e.message)
+              return false
+            })
+
+            return () => h('div', slots.default && slots.default())
+          },
+        },
+        null,
+        () => [h(Comp)],
+      ),
+      root,
+    )
+    await nextTick()
+    // only watchEffect as ran so far
+    expect(errors.value).toHaveLength(2)
+    expect(errors.value[0]).toBe(ERROR_IN_SCOPE)
+    expect(errors.value[1]).toBe(ERROR_OUT_SCOPE)
+
+    warn.mockRestore()
+  })
+
+  test('should be executed correctly', () => {
+    const v = ref(1)
+    let foo = ''
+
+    watch(
+      v,
+      () => {
+        foo += '1'
+      },
+      {
+        flush: 'sync',
+      },
+    )
+    watch(
+      v,
+      () => {
+        foo += '2'
+      },
+      {
+        flush: 'sync',
+      },
+    )
+
+    expect(foo).toBe('')
+    v.value++
+    expect(foo).toBe('12')
+  })
+
+  // 12045
+  test('sync watcher should not break pre watchers', async () => {
+    const count1 = ref(0)
+    const count2 = ref(0)
+
+    watch(
+      count1,
+      () => {
+        count2.value++
+      },
+      { flush: 'sync' },
+    )
+
+    const spy1 = vi.fn()
+    watch([count1, count2], spy1)
+
+    const spy2 = vi.fn()
+    watch(count1, spy2)
+
+    count1.value++
+
+    await nextTick()
+    expect(spy1).toHaveBeenCalled()
+    expect(spy2).toHaveBeenCalled()
+  })
+
+  // #12631
+  test('this.$watch w/ onScopeDispose', () => {
+    const onCleanup = vi.fn()
+    const toggle = ref(true)
+
+    const Comp = defineComponent({
+      render() {},
+      created(this: any) {
+        this.$watch(
+          () => 1,
+          function () {},
+        )
+        onScopeDispose(onCleanup)
+      },
+    })
+
+    const App = defineComponent({
+      render() {
+        return toggle.value ? h(Comp) : null
+      },
+    })
+
+    const root = nodeOps.createElement('div')
+    createApp(App).mount(root)
+    expect(onCleanup).toBeCalledTimes(0)
+  })
+
+  test('a watcher that outlives its owner no longer reports errors to it', async () => {
+    const source = ref(0)
+    const show = ref(true)
+    const scope = effectScope(true)
+    const errors: string[] = []
+    const Child = defineComponent({
+      setup() {
+        scope.run(() => {
+          watch(
+            source,
+            value => {
+              throw new Error(`error ${value}`)
+            },
+            { flush: 'sync' },
+          )
+        })
+        return () => null
+      },
+    })
+    const app = createApp({
+      render: () => (show.value ? h(Child) : null),
+    })
+    app.config.errorHandler = e => errors.push((e as Error).message)
+    app.mount(nodeOps.createElement('div'))
+
+    source.value = 1
+    expect(errors).toEqual(['error 1'])
+
+    show.value = false
+    await nextTick()
+    expect(() => source.value++).toThrow('error 2')
+    expect(errors).toEqual(['error 1'])
+    expect(
+      'Unhandled error during execution of watcher callback',
+    ).toHaveBeenWarned()
+    scope.stop()
+  })
+
+  describe.skipIf(!global.gc)('owner of a watcher in another scope', () => {
+    const gc = () => {
+      return new Promise<void>(resolve => {
+        setTimeout(() => {
+          global.gc!()
+          resolve()
+        })
+      })
+    }
+
+    type CreateWatcher = (source: Ref<number>, cb: () => void) => void
+
+    // removes the child whose setup created a watcher, then changes the source
+    async function removedOwner(
+      createWatcher: CreateWatcher,
+      inOwnScope = false,
+    ) {
+      let child: { deref(): unknown }
+      let calls = 0
+      const source = ref(0)
+      const show = ref(true)
+      const scope = effectScope(true)
+      const Child = defineComponent({
+        setup() {
+          // @ts-expect-error ES2021 API
+          child = new WeakRef(getCurrentInstance()!)
+          const create = () => createWatcher(source, () => calls++)
+          if (inOwnScope) create()
+          else scope.run(create)
+          // an element would keep its parent component reachable in dev
+          return () => null
+        },
+      })
+      const root = nodeOps.createElement('div')
+      render(
+        h(() => (show.value ? h(Child) : null)),
+        root,
+      )
+      await nextTick()
+      show.value = false
+      await nextTick()
+      await gc()
+      const released = child!.deref() === undefined
+      const before = calls
+      source.value++
+      await nextTick()
+      render(null, root)
+      scope.stop()
+      return { released, fired: calls > before }
+    }
+
+    const flushes = ['pre', 'post', 'sync'] as const
+
+    test.each(flushes)(
+      'releases the removed owner of a watch in a longer-lived scope (flush: %s)',
+      async flush => {
+        expect(
+          await removedOwner((source, cb) => {
+            watch(source, cb, { flush })
+          }),
+        ).toEqual({ released: true, fired: true })
+      },
+    )
+
+    test.each(flushes)(
+      'releases the removed owner of a watchEffect in a longer-lived scope (flush: %s)',
+      async flush => {
+        expect(
+          await removedOwner((source, cb) => {
+            watchEffect(
+              () => {
+                void source.value
+                cb()
+              },
+              { flush },
+            )
+          }),
+        ).toEqual({ released: true, fired: true })
+      },
+    )
+
+    // guard: passes before and after the fix
+    test('releases the removed owner of a watch in its own scope', async () => {
+      expect(
+        await removedOwner((source, cb) => void watch(source, cb), true),
+      ).toEqual({ released: true, fired: false })
+    })
+
+    // guard: passes before the fix, which must not make the owner hold on to
+    // the watchers it is released from
+    test.each(['scope', 'handle'] as const)(
+      'releases a watcher stopped by its %s while the owner stays mounted',
+      async by => {
+        let captured: { deref(): unknown }
+        let stop: (() => void) | undefined
+        const source = ref(0)
+        const longLived = effectScope(true)
+        const Comp = defineComponent({
+          setup() {
+            const scope = by === 'scope' ? effectScope(true) : longLived
+            scope.run(() => {
+              const value = {}
+              // @ts-expect-error ES2021 API
+              captured = new WeakRef(value)
+              const handle = watch(source, () => void value)
+              stop = by === 'scope' ? () => scope.stop() : handle
+            })
+            return () => h('p', 'comp')
+          },
+        })
+        const root = nodeOps.createElement('div')
+        render(h(Comp), root)
+        await nextTick()
+        stop!()
+        stop = undefined
+        await gc()
+        expect(captured!.deref()).toBeUndefined()
+        expect(serializeInner(root)).toBe('<p>comp</p>')
+        render(null, root)
+        longLived.stop()
+      },
+    )
+
+    test('releases an owner that unmounted before its async setup resumed', async () => {
+      let child: { deref(): unknown }
+      let resolve!: () => void
+      let calls = 0
+      const source = ref(0)
+      const show = ref(true)
+      const scope = effectScope(true)
+      const Child = defineComponent({
+        async setup() {
+          // @ts-expect-error ES2021 API
+          child = new WeakRef(getCurrentInstance()!)
+          let __temp: any, __restore: any
+          ;[__temp, __restore] = withAsyncContext(
+            () => new Promise<void>(r => (resolve = r)),
+          )
+          await __temp
+          __restore()
+          scope.run(() => watch(source, () => calls++))
+          return () => null
+        },
+      })
+      const root = nodeOps.createElement('div')
+      render(
+        h(() => h(Suspense, () => (show.value ? h(Child) : null))),
+        root,
+      )
+      await nextTick()
+      show.value = false
+      await nextTick()
+      resolve()
+      await new Promise(r => setTimeout(r))
+      await gc()
+      const released = child!.deref() === undefined
+      source.value++
+      await nextTick()
+      expect({ released, calls }).toEqual({ released: true, calls: 1 })
+      render(null, root)
+      scope.stop()
+    })
+  })
+
+  test.each<[string, (createWatcher: () => void) => void]>([
+    [
+      'a child scope, after the watcher of an earlier one stopped',
+      createWatcher => {
+        const stop = effectScope().run(() => watch(ref(0), () => {}))!
+        effectScope().run(createWatcher)
+        stop()
+      },
+    ],
+    [
+      'a detached scope stopped in onUnmounted',
+      createWatcher => {
+        const scope = effectScope(true)
+        scope.run(createWatcher)
+        onUnmounted(() => scope.stop())
+      },
+    ],
+  ])(
+    'reports the cleanup error of a watcher in %s to its unmounting owner',
+    (_, setup) => {
+      const source = ref(0)
+      const errors: string[] = []
+      const app = createApp({
+        setup() {
+          setup(() => {
+            watch(
+              source,
+              (_, __, onCleanup) => {
+                onCleanup(() => {
+                  throw new Error('cleanup')
+                })
+              },
+              { immediate: true },
+            )
+          })
+          return () => null
+        },
+      })
+      app.config.errorHandler = e => errors.push((e as Error).message)
+      app.mount(nodeOps.createElement('div'))
+      app.unmount()
+      expect(errors).toEqual(['cleanup'])
+    },
+  )
 })

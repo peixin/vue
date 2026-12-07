@@ -9,11 +9,14 @@ import {
   resolveTransitionProps,
   vtcKey,
 } from './Transition'
+import { type VShowElement, vShowHidden } from '../directives/vShow'
 import {
+  type ComponentInternalInstance,
   type ComponentOptions,
   DeprecationTypes,
   Fragment,
   type SetupContext,
+  Text,
   type VNode,
   compatUtils,
   createVNode,
@@ -28,19 +31,49 @@ import {
 } from '@vue/runtime-core'
 import { extend } from '@vue/shared'
 
-const positionMap = new WeakMap<VNode, DOMRect>()
-const newPositionMap = new WeakMap<VNode, DOMRect>()
+interface Position {
+  top: number
+  left: number
+}
+
+// the item of an enclosing group that a nested group is rendered in, sampled
+// together with the old positions of the nested group's own children
+interface Origin extends Position {
+  item: Element
+  willMove: () => boolean
+}
+
+const positionMap = new WeakMap<VNode, Position>()
+const newPositionMap = new WeakMap<VNode, Position>()
 const moveCbKey = Symbol('_moveCb')
 const enterCbKey = Symbol('_enterCb')
+// groups that have re-rendered but not yet run their move, mapped to whether
+// they are going to move their children
+const pendingGroups = new WeakMap<ComponentInternalInstance, () => boolean>()
+
 export type TransitionGroupProps = Omit<TransitionProps, 'mode'> & {
   tag?: string
   moveClass?: string
 }
 
-const TransitionGroupImpl: ComponentOptions = {
+/**
+ * Wrap logic that modifies TransitionGroup properties in a function
+ * so that it can be annotated as pure
+ */
+const decorate = (t: typeof TransitionGroupImpl) => {
+  // TransitionGroup does not support "mode" so we need to remove it from the
+  // props declarations, but direct delete operation is considered a side effect
+  delete t.props.mode
+  if (__COMPAT__) {
+    t.__isBuiltIn = true
+  }
+  return t
+}
+
+const TransitionGroupImpl: ComponentOptions = /*@__PURE__*/ decorate({
   name: 'TransitionGroup',
 
-  props: /*#__PURE__*/ extend({}, TransitionPropsValidators, {
+  props: /*@__PURE__*/ extend({}, TransitionPropsValidators, {
     tag: String,
     moveClass: String,
   }),
@@ -50,32 +83,49 @@ const TransitionGroupImpl: ComponentOptions = {
     const state = useTransitionState()
     let prevChildren: VNode[]
     let children: VNode[]
+    let origins: Origin[] | undefined
+    let moves: boolean | undefined
+    // probed lazily: the move class is checked on a child after the patch, and a
+    // nested group may need the answer before this group's own updated hook
+    const willMove = () => {
+      if (moves === undefined) {
+        // children is guaranteed to exist after initial render
+        moves =
+          prevChildren.length > 0 &&
+          hasCSSTransform(
+            prevChildren[0].el as ElementWithTransition,
+            instance.vnode.el as Node,
+            resolveMoveClass(props),
+          )
+      }
+      return moves
+    }
 
     onUpdated(() => {
-      // children is guaranteed to exist after initial render
-      if (!prevChildren.length) {
+      pendingGroups.delete(instance)
+      if (!willMove()) {
+        prevChildren = []
+        origins = undefined
         return
       }
-      const moveClass = props.moveClass || `${props.name || 'v'}-move`
-
-      if (
-        !hasCSSTransform(
-          prevChildren[0].el as ElementWithTransition,
-          instance.vnode.el as Node,
-          moveClass,
-        )
-      ) {
-        return
-      }
+      const moveClass = resolveMoveClass(props)
 
       // we divide the work into three loops to avoid mixing DOM reads and writes
       // in each iteration - which helps prevent layout thrashing.
       prevChildren.forEach(callPendingCbs)
-      prevChildren.forEach(recordPosition)
+      // between them, the enclosing groups that move animate how far the item
+      // this group is rendered in has moved, so that part is left out here. The
+      // item is sampled together with this group's children both times, so the
+      // two samples stay in the same frame whether or not those groups have
+      // already applied their own translations.
+      const shift =
+        origins && getOriginShift(origins, instance.vnode.el as Node)
+      origins = undefined
+      prevChildren.forEach(c => recordPosition(c, shift))
       const movedChildren = prevChildren.filter(applyTranslation)
 
       // force reflow to put everything in position
-      forceReflow()
+      forceReflow(instance.vnode.el as Node)
 
       movedChildren.forEach(c => {
         const el = c.el as ElementWithTransition
@@ -86,7 +136,7 @@ const TransitionGroupImpl: ComponentOptions = {
           if (e && e.target !== el) {
             return
           }
-          if (!e || /transform$/.test(e.propertyName)) {
+          if (!e || e.propertyName.endsWith('transform')) {
             el.removeEventListener('transitionend', cb)
             ;(el as any)[moveCbKey] = null
             removeTransitionClass(el, moveClass)
@@ -94,6 +144,7 @@ const TransitionGroupImpl: ComponentOptions = {
         })
         el.addEventListener('transitionend', cb)
       })
+      prevChildren = []
     })
 
     return () => {
@@ -113,10 +164,16 @@ const TransitionGroupImpl: ComponentOptions = {
       }
 
       prevChildren = []
+      moves = undefined
       if (children) {
         for (let i = 0; i < children.length; i++) {
           const child = children[i]
-          if (child.el && child.el instanceof Element) {
+          if (
+            child.el &&
+            child.el instanceof Element &&
+            // Hidden v-show nodes have no previous layout box to animate from.
+            !(child.el as VShowElement)[vShowHidden]
+          ) {
             prevChildren.push(child)
             setTransitionHooks(
               child,
@@ -127,10 +184,7 @@ const TransitionGroupImpl: ComponentOptions = {
                 instance,
               ),
             )
-            positionMap.set(
-              child,
-              (child.el as Element).getBoundingClientRect(),
-            )
+            positionMap.set(child, getPosition(child.el as HTMLElement))
           }
         }
       }
@@ -144,28 +198,20 @@ const TransitionGroupImpl: ComponentOptions = {
             child,
             resolveTransitionHooks(child, cssTransitionProps, state, instance),
           )
-        } else if (__DEV__) {
+        } else if (__DEV__ && child.type !== Text) {
           warn(`<TransitionGroup> children must be keyed.`)
         }
+      }
+
+      if (prevChildren.length) {
+        origins = getOrigins(instance)
+        pendingGroups.set(instance, willMove)
       }
 
       return createVNode(tag, null, children)
     }
   },
-}
-
-if (__COMPAT__) {
-  TransitionGroupImpl.__isBuiltIn = true
-}
-
-/**
- * TransitionGroup does not support "mode" so we need to remove it from the
- * props declarations, but direct delete operation is considered a side effect
- * and will make the entire transition feature non-tree-shakeable, so we do it
- * in a function and mark the function's invocation as pure.
- */
-const removeMode = (props: any) => delete props.mode
-/*#__PURE__*/ removeMode(TransitionGroupImpl.props)
+})
 
 export const TransitionGroup = TransitionGroupImpl as unknown as {
   new (): {
@@ -183,8 +229,12 @@ function callPendingCbs(c: VNode) {
   }
 }
 
-function recordPosition(c: VNode) {
-  newPositionMap.set(c, (c.el as Element).getBoundingClientRect())
+function resolveMoveClass(props: TransitionGroupProps): string {
+  return props.moveClass || `${props.name || 'v'}-move`
+}
+
+function recordPosition(c: VNode, shift?: Position) {
+  newPositionMap.set(c, getPosition(c.el as HTMLElement, shift))
 }
 
 function applyTranslation(c: VNode): VNode | undefined {
@@ -193,11 +243,69 @@ function applyTranslation(c: VNode): VNode | undefined {
   const dx = oldPos.left - newPos.left
   const dy = oldPos.top - newPos.top
   if (dx || dy) {
-    const s = (c.el as HTMLElement).style
-    s.transform = s.webkitTransform = `translate(${dx}px,${dy}px)`
+    const el = c.el as HTMLElement
+    const s = el.style
+    const rect = el.getBoundingClientRect()
+    let scaleX = 1
+    let scaleY = 1
+    if (el.offsetWidth) scaleX = rect.width / el.offsetWidth
+    if (el.offsetHeight) scaleY = rect.height / el.offsetHeight
+    if (!Number.isFinite(scaleX) || scaleX === 0) scaleX = 1
+    if (!Number.isFinite(scaleY) || scaleY === 0) scaleY = 1
+    // Avoid division noise when scale is effectively 1.
+    if (Math.abs(scaleX - 1) < 0.01) scaleX = 1
+    if (Math.abs(scaleY - 1) < 0.01) scaleY = 1
+    s.transform = s.webkitTransform = `translate(${dx / scaleX}px,${
+      dy / scaleY
+    }px)`
     s.transitionDuration = '0s'
     return c
   }
+}
+
+function getPosition(el: Element, shift?: Position): Position {
+  const rect = el.getBoundingClientRect()
+  return {
+    left: rect.left - (shift ? shift.left : 0),
+    top: rect.top - (shift ? shift.top : 0),
+  }
+}
+
+// origins in the enclosing groups that are updating as well, nearest first
+function getOrigins(instance: ComponentInternalInstance): Origin[] | undefined {
+  let origins: Origin[] | undefined
+  for (let group = instance.parent; group; group = group.parent) {
+    const willMove = pendingGroups.get(group)
+    if (willMove) {
+      const item = findItem(group.vnode.el as Node, instance.vnode.el as Node)
+      if (item) {
+        ;(origins || (origins = [])).push(
+          extend(getPosition(item), { item, willMove }),
+        )
+      }
+    }
+  }
+  return origins
+}
+
+// the item of the group rooted at `root` that `node` is rendered in
+function findItem(root: Node, node: Node | null): Element | undefined {
+  // a group without `tag` renders a fragment, its children share the parent node
+  const container = root.nodeType === 1 ? root : root.parentNode
+  while (node && node.parentNode !== container) {
+    node = node.parentNode
+  }
+  if (node && node.nodeType === 1) {
+    return node as Element
+  }
+}
+
+// the nearest origin whose group is going to move it: what farther groups
+// animate is part of its movement. An item this group's elements have left
+// since no longer carries them.
+function getOriginShift(origins: Origin[], root: Node): Position | undefined {
+  const origin = origins.find(o => o.willMove() && o.item.contains(root))
+  return origin && getPosition(origin.item, origin)
 }
 
 function hasCSSTransform(

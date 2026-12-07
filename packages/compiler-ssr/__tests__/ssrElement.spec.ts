@@ -1,3 +1,4 @@
+import { createObjectProperty, createSimpleExpression } from '@vue/compiler-dom'
 import { getCompiledString } from './utils'
 import { compile } from '../src'
 
@@ -164,6 +165,35 @@ describe('ssr: element', () => {
         `)
     })
 
+    test('static style', () => {
+      expect(
+        getCompiledString(
+          `<div style="color: red; --Custom-Prop: 1px; z-index: 1; font-size: 14px !important"></div>`,
+        ),
+      ).toMatchInlineSnapshot(
+        `"\`<div style="color:red;--Custom-Prop:1px;z-index:1;font-size:14px !important;"></div>\`"`,
+      )
+    })
+
+    test('static style with escaping', () => {
+      expect(
+        getCompiledString(
+          `<div style="font-family: &quot;A&amp;B&quot;; background: url('a.png?x=1&y=2')"></div>`,
+        ),
+      ).toMatchInlineSnapshot(
+        `"\`<div style="font-family:&quot;A&amp;B&quot;;background:url(&#39;a.png?x=1&amp;y=2&#39;);"></div>\`"`,
+      )
+    })
+
+    test('v-bind:style + static style', () => {
+      expect(getCompiledString(`<div :style="bar" style="color:red;"></div>`))
+        .toMatchInlineSnapshot(`
+          "\`<div style="\${
+              _ssrRenderStyle([_ctx.bar, {"color":"red"}])
+            }"></div>\`"
+        `)
+    })
+
     test('static style + v-bind:style', () => {
       expect(getCompiledString(`<div style="color:red;" :style="bar"></div>`))
         .toMatchInlineSnapshot(`
@@ -189,6 +219,20 @@ describe('ssr: element', () => {
               _ssrRenderAttr("id", _ctx.id)
             } class="bar"></div>\`"
         `)
+    })
+
+    test('v-bind:arg (hidden)', () => {
+      expect(
+        getCompiledString(
+          `<div><span :hidden="false"></span><span :hidden="'until-found'"></span></div>`,
+        ),
+      ).toMatchInlineSnapshot(`
+        "\`<div><span\${
+            _ssrRenderDynamicAttr("hidden", false)
+          }></span><span\${
+            _ssrRenderDynamicAttr("hidden", 'until-found')
+          }></span></div>\`"
+      `)
     })
 
     test('v-bind:[arg]', () => {
@@ -260,6 +304,13 @@ describe('ssr: element', () => {
             }></div>\`"
         `)
 
+      expect(getCompiledString(`<div style="color:red;" v-bind="obj"></div>`))
+        .toMatchInlineSnapshot(`
+          "\`<div\${
+              _ssrRenderAttrs(_mergeProps({ style: {"color":"red"} }, _ctx.obj))
+            }></div>\`"
+        `)
+
       // should merge style and :style
       expect(
         getCompiledString(
@@ -289,11 +340,66 @@ describe('ssr: element', () => {
       `)
     })
 
-    test('custom dir', () => {
+    test.each([
+      ['<div className="card"/>', '<div class="card"></div>'],
+      ['<label htmlFor="field"/>', '<label for="field"></label>'],
+      ['<output htmlFor="field"/>', '<output for="field"></output>'],
+      ['<form acceptCharset="utf-8"/>', '<form accept-charset="utf-8"></form>'],
+      ['<meta httpEquiv="refresh"/>', '<meta http-equiv="refresh">'],
+      ['<div htmlFor="field"/>', '<div htmlFor="field"></div>'],
+      ['<svg className="icon"/>', '<svg className="icon"></svg>'],
+    ])('static DOM prop names in %s', (template, expected) => {
+      expect(getCompiledString(template)).toContain(expected)
+    })
+
+    test('static DOM prop names alongside bound attributes', () => {
+      expect(
+        getCompiledString(
+          `<span className="old" :class="cls"/><label htmlFor="old" :for="id"/>`,
+        ),
+      ).toMatchInlineSnapshot(`
+        "\`<span className="old" class="\${
+            _ssrRenderClass(_ctx.cls)
+          }"></span><label htmlFor="old"\${
+            _ssrRenderAttr("for", _ctx.id)
+          }></label>\`"
+      `)
+    })
+
+    test('static DOM prop names alongside bare attributes', () => {
+      expect(
+        getCompiledString(`<label for htmlFor="old"/>`),
+      ).toMatchInlineSnapshot(`"\`<label for htmlFor="old"></label>\`"`)
+    })
+
+    test('static DOM prop names on custom elements', () => {
+      expect(
+        compile(`<div><x-field className="card" htmlFor="target"/></div>`, {
+          isCustomElement: tag => tag === 'x-field',
+        }).code,
+      ).toContain('<x-field className="card" htmlFor="target"></x-field>')
+    })
+  })
+
+  describe('custom directives', () => {
+    // #8112 should respect textContent / innerHTML from directive getSSRProps
+    // if the element has no children
+    test('custom dir without children', () => {
       expect(getCompiledString(`<div v-xxx:x.y="z" />`)).toMatchInlineSnapshot(`
         "\`<div\${
+            _ssrRenderAttrs(_temp0 = _ssrGetDirectiveProps(_ctx, _directive_xxx, _ctx.z, "x", { y: true }))
+          }>\${
+            ("textContent" in _temp0) ? _ssrInterpolate(_temp0.textContent) : _temp0.innerHTML ?? ''
+          }</div>\`"
+      `)
+    })
+
+    test('custom dir with children', () => {
+      expect(getCompiledString(`<div v-xxx:x.y="z">hello</div>`))
+        .toMatchInlineSnapshot(`
+        "\`<div\${
             _ssrRenderAttrs(_ssrGetDirectiveProps(_ctx, _directive_xxx, _ctx.z, "x", { y: true }))
-          }></div>\`"
+          }>hello</div>\`"
       `)
     })
 
@@ -301,30 +407,69 @@ describe('ssr: element', () => {
       expect(getCompiledString(`<div class="foo" v-xxx />`))
         .toMatchInlineSnapshot(`
           "\`<div\${
-              _ssrRenderAttrs(_mergeProps({ class: "foo" }, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
-            }></div>\`"
+              _ssrRenderAttrs(_temp0 = _mergeProps({ class: "foo" }, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
+            }>\${
+              ("textContent" in _temp0) ? _ssrInterpolate(_temp0.textContent) : _temp0.innerHTML ?? ''
+            }</div>\`"
         `)
     })
 
     test('custom dir with v-bind', () => {
       expect(getCompiledString(`<div :title="foo" :class="bar" v-xxx />`))
         .toMatchInlineSnapshot(`
-        "\`<div\${
-            _ssrRenderAttrs(_mergeProps({
-              title: _ctx.foo,
-              class: _ctx.bar
-            }, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
-          }></div>\`"
-      `)
+          "\`<div\${
+              _ssrRenderAttrs(_temp0 = _mergeProps({
+                title: _ctx.foo,
+                class: _ctx.bar
+              }, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
+            }>\${
+              ("textContent" in _temp0) ? _ssrInterpolate(_temp0.textContent) : _temp0.innerHTML ?? ''
+            }</div>\`"
+        `)
+    })
+
+    test('custom dir with v-text', () => {
+      expect(getCompiledString(`<div v-xxx v-text="foo" />`))
+        .toMatchInlineSnapshot(`
+          "\`<div\${
+              _ssrRenderAttrs(_ssrGetDirectiveProps(_ctx, _directive_xxx))
+            }>\${
+              _ssrInterpolate(_ctx.foo)
+            }</div>\`"
+        `)
+    })
+
+    test('custom dir with v-text and normal attrs', () => {
+      expect(getCompiledString(`<div class="test" v-xxx v-text="foo" />`))
+        .toMatchInlineSnapshot(`
+          "\`<div\${
+              _ssrRenderAttrs(_mergeProps({ class: "test" }, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
+            }>\${
+              _ssrInterpolate(_ctx.foo)
+            }</div>\`"
+        `)
+    })
+
+    test('mulptiple custom dirs with v-text', () => {
+      expect(getCompiledString(`<div v-xxx v-yyy v-text="foo" />`))
+        .toMatchInlineSnapshot(`
+          "\`<div\${
+              _ssrRenderAttrs(_mergeProps(_ssrGetDirectiveProps(_ctx, _directive_xxx), _ssrGetDirectiveProps(_ctx, _directive_yyy)))
+            }>\${
+              _ssrInterpolate(_ctx.foo)
+            }</div>\`"
+        `)
     })
 
     test('custom dir with object v-bind', () => {
       expect(getCompiledString(`<div v-bind="x" v-xxx />`))
         .toMatchInlineSnapshot(`
-        "\`<div\${
-            _ssrRenderAttrs(_mergeProps(_ctx.x, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
-          }></div>\`"
-      `)
+          "\`<div\${
+              _ssrRenderAttrs(_temp0 = _mergeProps(_ctx.x, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
+            }>\${
+              ("textContent" in _temp0) ? _ssrInterpolate(_temp0.textContent) : _temp0.innerHTML ?? ''
+            }</div>\`"
+        `)
     })
 
     test('custom dir with object v-bind + normal bindings', () => {
@@ -332,12 +477,75 @@ describe('ssr: element', () => {
         getCompiledString(`<div v-bind="x" class="foo" v-xxx title="bar" />`),
       ).toMatchInlineSnapshot(`
         "\`<div\${
-            _ssrRenderAttrs(_mergeProps(_ctx.x, {
+            _ssrRenderAttrs(_temp0 = _mergeProps(_ctx.x, {
               class: "foo",
               title: "bar"
             }, _ssrGetDirectiveProps(_ctx, _directive_xxx)))
-          }></div>\`"
+          }>\${
+            ("textContent" in _temp0) ? _ssrInterpolate(_temp0.textContent) : _temp0.innerHTML ?? ''
+          }</div>\`"
       `)
+    })
+  })
+
+  test.each(['', '.attr'])(
+    'v-bind%s with Object.prototype member names',
+    modifier => {
+      expect(
+        getCompiledString(
+          `<span :hasOwnProperty${modifier}="a" :toString${modifier}="b" :valueOf${modifier}="c" :constructor${modifier}="d" :__proto__${modifier}="e" />`,
+        ),
+      ).toMatchInlineSnapshot(`
+        "\`<span\${
+            _ssrRenderAttr("hasOwnProperty", _ctx.a)
+          }\${
+            _ssrRenderAttr("toString", _ctx.b)
+          }\${
+            _ssrRenderAttr("valueOf", _ctx.c)
+          }\${
+            _ssrRenderAttr("constructor", _ctx.d)
+          }\${
+            _ssrRenderAttr("__proto__", _ctx.e)
+          }></span>\`"
+      `)
+    },
+  )
+
+  describe('SVG attribute casing', () => {
+    test('passes the tag when merging props', () => {
+      expect(getCompiledString(`<svg viewBox="0 0 24 24" v-bind="attrs"/>`))
+        .toMatchInlineSnapshot(`
+          "\`<svg\${
+              _ssrRenderAttrs(_mergeProps({ viewBox: "0 0 24 24" }, _ctx.attrs), "svg")
+            }></svg>\`"
+        `)
+    })
+
+    test('passes the tag for title in the SVG namespace', () => {
+      expect(getCompiledString(`<svg><title v-bind="attrs">Icon</title></svg>`))
+        .toMatchInlineSnapshot(`
+          "\`<svg><title\${
+              _ssrRenderAttrs(_ctx.attrs, "title")
+            }>Icon</title></svg>\`"
+        `)
+    })
+
+    test('passes the tag for directive transforms with dynamic keys', () => {
+      const { code } = compile(`<div><svg :viewBox="value"/></div>`, {
+        directiveTransforms: {
+          bind: dir => ({
+            props: [
+              createObjectProperty(
+                createSimpleExpression('_ctx.key', false),
+                dir.exp!,
+              ),
+            ],
+          }),
+        },
+      })
+      expect(code).toContain(
+        `_ssrRenderDynamicAttr(_ctx.key, _ctx.value, "svg")`,
+      )
     })
   })
 })

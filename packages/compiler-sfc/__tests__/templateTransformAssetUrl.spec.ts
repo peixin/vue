@@ -114,6 +114,65 @@ describe('compiler sfc: transform asset url', () => {
     expect(code).toMatch(`"xlink:href": "#myCircle"`)
   })
 
+  // #9919
+  test('should transform subpath import paths', () => {
+    const { code } = compileWithAssetUrls(
+      `<img src="#src/assets/vue.svg" />` +
+        `<img src="#/src/assets/vue.svg" />`,
+    )
+    expect(code).toContain(`_imports_0 from '#src/assets/vue.svg'`)
+    expect(code).toContain(`_imports_1 from '#/src/assets/vue.svg'`)
+  })
+
+  test('should not transform pure hash values for custom asset URL tags', () => {
+    const { code } = compileWithAssetUrls(
+      `<foo bar="#fragment" />` +
+        `<foo bar="#src/assets/vue.svg" />` +
+        `<foo bar="#/src/assets/vue.svg" />`,
+      {
+        tags: {
+          foo: ['bar'],
+        },
+      },
+    )
+
+    expect(code).toContain(`bar: "#fragment"`)
+    expect(code).toContain(`bar: "#src/assets/vue.svg"`)
+    expect(code).toContain(`bar: "#/src/assets/vue.svg"`)
+    expect(code).not.toContain(`from '#fragment'`)
+    expect(code).not.toContain(`from '#src/assets/vue.svg'`)
+    expect(code).not.toContain(`from '#/src/assets/vue.svg'`)
+  })
+
+  test('should not throw for malformed percent-encoding in asset paths', () => {
+    const { code } = compileWithAssetUrls(`<img src="./foo%.png" />`)
+
+    expect(code).toContain(`import _imports_0 from './foo%.png'`)
+  })
+
+  test('should not transform hash fragments on <image>', () => {
+    // `<image href="#...">` is an in-document fragment reference to another
+    // SVG element (like `<use>`), not a Node.js subpath import specifier.
+    const { code } = compileWithAssetUrls(
+      `<svg><image href="#" /><image href="#myClip" /></svg>`,
+      { includeAbsolute: true },
+    )
+    expect(code).toContain(`href: "#"`)
+    expect(code).toContain(`href: "#myClip"`)
+    expect(code).not.toContain(`from '#'`)
+    expect(code).not.toContain(`from '#myClip'`)
+  })
+
+  test('should not transform bare `#` value into an import', () => {
+    // A bare `#` is never a valid module specifier and should always be left
+    // untouched, even on tags that otherwise support subpath imports.
+    const { code } = compileWithAssetUrls(`<img src="#" />`, {
+      includeAbsolute: true,
+    })
+    expect(code).toContain(`src: "#"`)
+    expect(code).not.toContain(`from '#'`)
+  })
+
   test('should allow for full base URLs, with paths', () => {
     const { code } = compileWithAssetUrls(`<img src="./logo.png" />`, {
       base: 'http://localhost:3000/src/',
@@ -195,5 +254,41 @@ describe('compiler sfc: transform asset url', () => {
     )
     expect(code).toMatch(`_createElementVNode`)
     expect(code).toContain(`import _imports_0 from './foo bar.png'`)
+  })
+
+  test.each([
+    [
+      'base query',
+      'https://cdn.example.com/assets/?token=abc',
+      './logo.png',
+      'https://cdn.example.com/assets/logo.png',
+    ],
+    [
+      'candidate query',
+      'https://cdn.example.com/assets/',
+      './logo.svg?url=https://other.example/image',
+      'https://cdn.example.com/assets/logo.svg?url=https://other.example/image',
+    ],
+    [
+      'candidate fragment',
+      'https://cdn.example.com/assets/',
+      './logo.svg#//icon/../view',
+      'https://cdn.example.com/assets/logo.svg#//icon/../view',
+    ],
+  ])(
+    'should keep the %s out of path normalization',
+    (_, base, url, expected) => {
+      const { code } = compileWithAssetUrls(`<img src="${url}" />`, { base })
+
+      expect(code).toContain(`src: ${JSON.stringify(expected)}`)
+    },
+  )
+
+  test('should retain tilde base normalization', () => {
+    const { code } = compileWithAssetUrls(`<img src="./logo.png" />`, {
+      base: '~/assets/',
+    })
+
+    expect(code).toContain(`src: "assets/logo.png"`)
   })
 })

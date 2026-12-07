@@ -1,16 +1,22 @@
 import {
+  KeepAlive,
+  type VNode,
+  computed,
   createApp,
   defineComponent,
   h,
   nextTick,
   nodeOps,
+  onBeforeUnmount,
   onErrorCaptured,
   onMounted,
+  onUnmounted,
   ref,
   render,
   watch,
   watchEffect,
 } from '@vue/runtime-test'
+import { ErrorCodes, ErrorTypeStrings } from '../src/errorHandling'
 
 describe('error handling', () => {
   test('propagation', () => {
@@ -608,6 +614,183 @@ describe('error handling', () => {
     expect(handler).toHaveBeenCalledWith(error, {}, 'render function')
     expect(handler).toHaveBeenCalledTimes(1)
   })
+
+  test('errors in scheduler job with owner instance should be caught', async () => {
+    let vnode: VNode
+    const x = ref(0)
+    const app = createApp({
+      render() {
+        return (vnode = vnode || h('div', x.value))
+      },
+    })
+
+    app.config.errorHandler = vi.fn()
+    app.mount(nodeOps.createElement('div'))
+
+    const error = new Error('error')
+    Object.defineProperty(vnode!, 'el', {
+      get() {
+        throw error
+      },
+    })
+
+    x.value++
+    await nextTick()
+    expect(app.config.errorHandler).toHaveBeenCalledWith(
+      error,
+      {},
+      ErrorTypeStrings[ErrorCodes.COMPONENT_UPDATE],
+    )
+  })
+
+  // #11286
+  test('handle error in computed', async () => {
+    const err = new Error()
+    const handler = vi.fn()
+
+    const count = ref(1)
+    const x = computed(() => {
+      if (count.value === 2) throw err
+      return count.value + 1
+    })
+
+    const app = createApp({
+      setup() {
+        return () => x.value
+      },
+    })
+
+    app.config.errorHandler = handler
+    app.mount(nodeOps.createElement('div'))
+
+    count.value = 2
+
+    await nextTick()
+    expect(handler).toHaveBeenCalledWith(
+      err,
+      {},
+      ErrorTypeStrings[ErrorCodes.COMPONENT_UPDATE],
+    )
+  })
+
+  // #11624
+  test('in computed that is used as key for watch', async () => {
+    const err = new Error('foo')
+    const fn = vi.fn()
+    const trigger = ref(false)
+
+    const Comp = {
+      setup() {
+        onErrorCaptured((err, instance, info) => {
+          fn(err, info)
+          return false
+        })
+        return () => h(Child)
+      },
+    }
+
+    const Child = {
+      setup() {
+        const foo = computed(() => {
+          if (trigger.value) throw err
+          return 1
+        })
+        watch(foo, () => {})
+        return () => null
+      },
+    }
+
+    render(h(Comp), nodeOps.createElement('div'))
+
+    trigger.value = true
+    await nextTick()
+    expect(fn).toHaveBeenCalledWith(
+      err,
+      ErrorTypeStrings[ErrorCodes.COMPONENT_UPDATE],
+    )
+  })
+
+  test.each([onBeforeUnmount, onUnmounted])(
+    'captures teardown errors before the ancestor finishes unmounting (%s)',
+    async registerHook => {
+      const error = new Error('teardown failed')
+      const handler = vi.fn((_: unknown) => false)
+      const Child = {
+        setup() {
+          registerHook(() => {
+            throw error
+          })
+          return () => null
+        },
+      }
+      const Parent = {
+        setup() {
+          onErrorCaptured(handler)
+          return () => h(Child)
+        },
+      }
+      const root = nodeOps.createElement('div')
+      render(h(Parent), root)
+      render(null, root)
+      await nextTick()
+
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(handler.mock.calls[0][0]).toBe(error)
+    },
+  )
+
+  test.each([false, true])(
+    'late mounted rejection (keep alive: %s)',
+    async keepAlive => {
+      const error = new Error('request failed')
+      let reject!: (error: Error) => void
+      const pending = new Promise<void>((_, rejectPending) => {
+        reject = rejectPending
+      })
+      const innerHandler = vi.fn(() => false)
+      const outerHandler = vi.fn(() => false)
+      const appHandler = vi.fn()
+      const show = ref(true)
+      const Child = {
+        setup() {
+          onMounted(() => pending)
+          return () => h('div', 'child')
+        },
+      }
+      const Boundary = {
+        setup() {
+          onErrorCaptured(innerHandler)
+          return () => h(Child)
+        },
+      }
+      const app = createApp({
+        setup() {
+          onErrorCaptured(outerHandler)
+          const content = () => (show.value ? h(Boundary) : h('p', 'left'))
+          return keepAlive
+            ? () => h(KeepAlive, null, { default: content })
+            : content
+        },
+      })
+      app.config.errorHandler = appHandler
+      const root = nodeOps.createElement('div')
+      app.mount(root)
+      show.value = false
+      await nextTick()
+
+      reject(error)
+      await new Promise(r => setTimeout(r))
+      expect(innerHandler).toHaveBeenCalledTimes(keepAlive ? 1 : 0)
+      expect(outerHandler).toHaveBeenCalledTimes(keepAlive ? 0 : 1)
+      expect(keepAlive ? innerHandler : outerHandler).toHaveBeenCalledWith(
+        error,
+        expect.any(Object),
+        'mounted hook',
+      )
+      expect(appHandler).not.toHaveBeenCalled()
+      app.unmount()
+    },
+  )
 
   // native event handler handling should be tested in respective renderers
 })

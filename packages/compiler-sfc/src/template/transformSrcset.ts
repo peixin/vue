@@ -1,4 +1,3 @@
-import path from 'path'
 import {
   ConstantTypes,
   type ExpressionNode,
@@ -12,6 +11,8 @@ import {
   isDataUrl,
   isExternalUrl,
   isRelativeUrl,
+  joinUrl,
+  normalizeDecodedImportPath,
   parseUrl,
 } from './templateUtils'
 import {
@@ -71,6 +72,7 @@ export const transformSrcset: NodeTransform = (
 
           const shouldProcessUrl = (url: string) => {
             return (
+              url &&
               !isExternalUrl(url) &&
               !isDataUrl(url) &&
               (options.includeAbsolute || isRelativeUrl(url))
@@ -82,7 +84,10 @@ export const transformSrcset: NodeTransform = (
           }
 
           if (options.base) {
-            const base = options.base
+            const base = parseUrl(options.base)
+            const basePath = base.host
+              ? base.pathname || '/'
+              : options.base.split(/[?#]/, 1)[0]
             const set: string[] = []
             let needImportTransform = false
 
@@ -90,7 +95,7 @@ export const transformSrcset: NodeTransform = (
               let { url, descriptor } = candidate
               descriptor = descriptor ? ` ${descriptor}` : ``
               if (url[0] === '.') {
-                candidate.url = (path.posix || path).join(base, url)
+                candidate.url = joinUrl(base, url, basePath)
                 set.push(candidate.url + descriptor)
               } else if (shouldProcessUrl(url)) {
                 needImportTransform = true
@@ -108,12 +113,14 @@ export const transformSrcset: NodeTransform = (
           const compoundExpression = createCompoundExpression([], attr.loc)
           imageCandidates.forEach(({ url, descriptor }, index) => {
             if (shouldProcessUrl(url)) {
-              const { path } = parseUrl(url)
-              let exp: SimpleExpressionNode
-              if (path) {
+              const { path, hash } = parseUrl(url)
+              const source = path ? path : hash
+              if (source) {
+                const normalizedSource = normalizeDecodedImportPath(source)
                 const existingImportsIndex = context.imports.findIndex(
-                  i => i.path === path,
+                  i => i.path === normalizedSource,
                 )
+                let exp: SimpleExpressionNode
                 if (existingImportsIndex > -1) {
                   exp = createSimpleExpression(
                     `_imports_${existingImportsIndex}`,
@@ -128,7 +135,15 @@ export const transformSrcset: NodeTransform = (
                     attr.loc,
                     ConstantTypes.CAN_STRINGIFY,
                   )
-                  context.imports.push({ exp, path })
+                  context.imports.push({ exp, path: normalizedSource })
+                }
+                if (path && hash) {
+                  exp = createSimpleExpression(
+                    `${exp.content} + '${hash}'`,
+                    false,
+                    attr.loc,
+                    ConstantTypes.CAN_STRINGIFY,
+                  )
                 }
                 compoundExpression.children.push(exp)
               }

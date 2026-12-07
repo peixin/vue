@@ -1,4 +1,5 @@
 import { BindingTypes } from '@vue/compiler-core'
+import { transformSync } from 'esbuild'
 import type { SFCScriptCompileOptions } from '../../src'
 import { assertCode, compileSFCScript } from '../utils'
 
@@ -6,7 +7,6 @@ describe('sfc reactive props destructure', () => {
   function compile(src: string, options?: Partial<SFCScriptCompileOptions>) {
     return compileSFCScript(src, {
       inlineTemplate: true,
-      propsDestructure: true,
       ...options,
     })
   }
@@ -69,6 +69,119 @@ describe('sfc reactive props destructure', () => {
     })
   })
 
+  test('for-of loop variable shadowing', () => {
+    const { content } = compile(`
+      <script setup lang="ts">
+      interface Props {
+        msg: string;
+        input: string[];
+      }
+      const { msg, input } = defineProps<Props>();
+      for (const msg of input) {
+        console.log('MESSAGE', msg);
+      }
+      console.log('NOT FAIL', { msg });
+      </script>
+    `)
+    // inside loop: should use local variable
+    expect(content).toMatch(`for (const msg of __props.input)`)
+    expect(content).toMatch(`console.log('MESSAGE', msg)`)
+    // after loop: should restore to prop reference
+    expect(content).toMatch(`console.log('NOT FAIL', { msg: __props.msg })`)
+    assertCode(content)
+  })
+
+  test('regular for loop variable shadowing', () => {
+    const { content } = compile(`
+      <script setup lang="ts">
+      const { i, len } = defineProps<{ i: number; len: number }>();
+      for (let i = 0; i < len; i++) {
+        console.log('INDEX', i);
+      }
+      console.log('AFTER', { i });
+      </script>
+    `)
+    // inside loop: should use local variable
+    expect(content).toMatch(`for (let i = 0; i < __props.len; i++)`)
+    expect(content).toMatch(`console.log('INDEX', i)`)
+    // after loop: should restore to prop reference
+    expect(content).toMatch(`console.log('AFTER', { i: __props.i })`)
+    assertCode(content)
+  })
+
+  test('var declaration shadowing in nested block', () => {
+    const { content } = compile(`<script setup lang="ts">
+const { foo = "a" } = defineProps<{ foo?: string }>();
+let bar: string | undefined;
+function init() {
+  {
+    var foo = "b";
+  }
+  bar = foo;
+}
+init();
+</script>`)
+    expect(content).toMatch(`var foo = "b"`)
+    expect(content).toMatch(`bar = foo`)
+    expect(content).not.toMatch(`bar = __props.foo`)
+    assertCode(content)
+  })
+
+  test('var declaration shadowing before declaration in nested block', () => {
+    const { content } = compile(`<script setup lang="ts">
+const { foo = "a" } = defineProps<{ foo?: string }>();
+let bar: string | undefined;
+function init() {
+  bar = foo;
+  {
+    var foo = "b";
+  }
+}
+init();
+</script>`)
+    expect(content).toMatch(`bar = foo`)
+    expect(content).toMatch(`var foo = "b"`)
+    expect(content).not.toMatch(`bar = __props.foo`)
+    assertCode(content)
+  })
+
+  test('var declaration shadowing before declaration in for loop', () => {
+    const { content } = compile(`<script setup lang="ts">
+const { foo = "a" } = defineProps<{ foo?: string }>();
+let bar: string | undefined;
+function init() {
+  bar = foo;
+  for (var foo = "b"; false;) {}
+}
+init();
+</script>`)
+    expect(content).toMatch(`bar = foo`)
+    expect(content).toMatch(`for (var foo = "b"; false;)`)
+    expect(content).not.toMatch(`bar = __props.foo`)
+    assertCode(content)
+  })
+
+  test('var declaration shadowing does not cross function scope', () => {
+    const { content } = compile(`<script setup lang="ts">
+const { foo = "a" } = defineProps<{ foo?: string }>();
+let bar: string | undefined;
+function init() {
+  function nested() {
+    {
+      var foo = "b";
+    }
+    return foo;
+  }
+  bar = foo;
+  nested();
+}
+init();
+</script>`)
+    expect(content).toMatch(`return foo`)
+    expect(content).toMatch(`bar = __props.foo`)
+    assertCode(content)
+  })
+
   test('default values w/ array runtime declaration', () => {
     const { content } = compile(`
       <script setup>
@@ -79,7 +192,7 @@ describe('sfc reactive props destructure', () => {
     // function
     // functions need to be marked with a skip marker
     expect(content)
-      .toMatch(`props: /*#__PURE__*/_mergeDefaults(['foo', 'bar', 'baz'], {
+      .toMatch(`props: /*@__PURE__*/_mergeDefaults(['foo', 'bar', 'baz'], {
   foo: 1,
   bar: () => ({}),
   func: () => {}, __skip_func: true
@@ -99,7 +212,7 @@ describe('sfc reactive props destructure', () => {
     // safely infer whether runtime type is Function (e.g. if the runtime decl
     // is imported, or spreads another object)
     expect(content)
-      .toMatch(`props: /*#__PURE__*/_mergeDefaults({ foo: Number, bar: Object, func: Function, ext: null }, {
+      .toMatch(`props: /*@__PURE__*/_mergeDefaults({ foo: Number, bar: Object, func: Function, ext: null }, {
   foo: 1,
   bar: () => ({}),
   func: () => {}, __skip_func: true,
@@ -123,7 +236,7 @@ describe('sfc reactive props destructure', () => {
     })
 
     expect(content).toMatch(`
-  props: /*#__PURE__*/_mergeDefaults(['foo', 'foo:bar'], {
+  props: /*@__PURE__*/_mergeDefaults(['foo', 'foo:bar'], {
   foo: 1,
   "foo:bar": 'foo-bar'
 }),`)
@@ -177,6 +290,27 @@ describe('sfc reactive props destructure', () => {
     assertCode(content)
   })
 
+  test('default values w/ type declaration including Function in a union', () => {
+    const { content } = compile(`
+      <script setup lang="ts">
+      import { fallback } from './utils'
+      const { foo = () => 1, bar = fallback, baz = {}, qux = 'qux' } = defineProps<{
+        foo?: (() => number) | string
+        bar?: (() => string) | null
+        baz?: Function | Record<string, number>
+        qux?: (() => string) | string
+      }>()
+      </script>
+    `)
+    expect(content).toMatch(`props: {
+    foo: { type: [Function, String], required: false, default: () => 1, skipFactory: true },
+    bar: { type: [Function, null], required: false, default: fallback, skipFactory: true },
+    baz: { type: [Function, Object], required: false, default: () => ({}) },
+    qux: { type: [Function, String], required: false, default: 'qux' }
+  }`)
+    assertCode(content)
+  })
+
   test('default values w/ type declaration, prod mode', () => {
     const { content } = compile(
       `
@@ -197,6 +331,21 @@ describe('sfc reactive props destructure', () => {
     boolb: { type: [Boolean, Number] },
     func: { type: Function, default: () => {} }
   }`)
+  })
+
+  test('with TSInstantiationExpression', () => {
+    const { content } = compile(
+      `
+      <script setup lang="ts">
+      type Foo = <T extends string | number>(data: T) => void
+      const { value } = defineProps<{ value: Foo }>()
+      const foo = value<123>
+      </script>
+    `,
+      { isProd: true },
+    )
+    assertCode(content)
+    expect(content).toMatch(`const foo = __props.value<123>`)
   })
 
   test('aliasing', () => {
@@ -344,6 +493,22 @@ describe('sfc reactive props destructure', () => {
     expect(content).toMatch(`props: ['item'],`)
   })
 
+  test('handle function parameters with same name as destructured props', () => {
+    const { content } = compile(`
+    <script setup>
+    const { value } = defineProps()
+    function test(value) {
+      try {
+      } catch {
+      }
+    }
+    console.log(value)
+    </script>
+  `)
+    assertCode(content)
+    expect(content).toMatch(`console.log(__props.value)`)
+  })
+
   test('defineProps/defineEmits in multi-variable declaration (full removal)', () => {
     const { content } = compile(`
     <script setup>
@@ -379,14 +544,15 @@ describe('sfc reactive props destructure', () => {
       ).toThrow(`destructure cannot use computed key`)
     })
 
-    test('should error when used with withDefaults', () => {
-      expect(() =>
-        compile(
-          `<script setup lang="ts">
-          const { foo } = withDefaults(defineProps<{ foo: string }>(), { foo: 'foo' })
-          </script>`,
-        ),
-      ).toThrow(`withDefaults() is unnecessary when using destructure`)
+    test('should warn when used with withDefaults', () => {
+      compile(
+        `<script setup lang="ts">
+        const { foo } = withDefaults(defineProps<{ foo: string }>(), { foo: 'foo' })
+        </script>`,
+      )
+      expect(
+        `withDefaults() is unnecessary when using destructure`,
+      ).toHaveBeenWarned()
     })
 
     test('should error if destructure reference local vars', () => {
@@ -497,5 +663,376 @@ describe('sfc reactive props destructure', () => {
         ),
       ).not.toThrowError()
     })
+  })
+
+  test('reactive props keep catch pattern bindings local', () => {
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      function inspect() {
+        try {
+          throw { message: 'caught' }
+        } catch ({ message }) {
+          return message
+        }
+      }
+      function readProp() { return message }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ message: 'prop' }, { expose: () => {} })
+    expect(bindings.readProp()).toBe('prop')
+    expect(bindings.inspect()).toBe('caught')
+  })
+
+  test('reactive props keep switch case bindings local', () => {
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      function inspect() {
+        switch (0) {
+          case 0:
+            const message = 'case'
+            return message
+        }
+      }
+      function readProp() { return message }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ message: 'prop' }, { expose: () => {} })
+    expect(bindings.readProp()).toBe('prop')
+    expect(bindings.inspect()).toBe('case')
+  })
+
+  test('reactive props keep nested catch pattern bindings local', () => {
+    const { content } = compile(
+      `<script setup>
+      const { message, fallback } = defineProps(['message', 'fallback'])
+      function inspect() {
+        try {
+          throw { entries: [], extra: 'caught' }
+        } catch ({ entries: [message = fallback], ...rest }) {
+          message += '!'
+          return [message, rest.extra, fallback]
+        }
+      }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup(
+      { message: 'prop', fallback: 'default' },
+      { expose: () => {} },
+    )
+    expect(bindings.inspect()).toEqual(['default!', 'caught', 'default'])
+  })
+
+  test('reactive props keep catch body bindings out of pattern defaults', () => {
+    const { content } = compile(
+      `<script setup>
+      const { fallback } = defineProps(['fallback'])
+      function inspect() {
+        try { throw [] } catch ([value = fallback]) {
+          const fallback = 'local'
+          return [value, fallback]
+        }
+      }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ fallback: 'prop' }, { expose: () => {} })
+    expect(bindings.inspect()).toEqual(['prop', 'local'])
+  })
+
+  test('reactive props keep switch bindings local to all cases', () => {
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      function inspect() {
+        let result = message
+        switch (message) {
+          case 'prop':
+            let message = 'case'
+          case 'other':
+            result += ':' + message
+            break
+        }
+        return [result, message]
+      }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ message: 'prop' }, { expose: () => {} })
+    expect(bindings.inspect()).toEqual(['prop:case', 'prop'])
+  })
+
+  test('reactive props keep switch case bindings in their temporal dead zone', () => {
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      function inspectBody() {
+        switch ('first') {
+          case 'first': return message
+          case 'second': let message = 'case'
+        }
+      }
+      function inspectTest() {
+        switch ('first') {
+          case message: return 'matched'
+          case 'second': let message = 'case'
+        }
+      }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ message: 'prop' }, { expose: () => {} })
+    expect(bindings.inspectBody).toThrow(ReferenceError)
+    expect(bindings.inspectTest).toThrow(ReferenceError)
+  })
+
+  test('reactive props stay outside switch var bindings in class static blocks', () => {
+    const statements = `
+      let local
+      class Example {
+        static {
+          switch (0) {
+            case 0:
+              var message = 'local'
+              local = message
+          }
+        }
+      }
+      function inspect() { return [local, message] }
+    `
+    const native = new Function('message', `${statements}; return inspect()`)
+    expect(native('prop')).toEqual(['local', 'prop'])
+
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      ${statements}
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const props = { message: 'prop' }
+    const bindings = component.setup(props, { expose: () => {} })
+    expect(bindings.inspect()).toEqual(native(props.message))
+    props.message = 'updated'
+    expect(bindings.inspect()).toEqual(native(props.message))
+  })
+
+  test('reactive props respect catch defaults and var scope in class static blocks', () => {
+    const statements = `
+      let caught, local
+      class Example {
+        static {
+          try { throw [] } catch ([value = message]) {
+            caught = value
+            var message = 'local'
+            local = message
+          }
+        }
+      }
+      function inspect() { return [caught, local] }
+      function readProp() { return message }
+    `
+    const native = new Function(
+      'message',
+      `${statements}; return [inspect(), readProp()]`,
+    )
+    const expected = native('prop')
+    expect(expected).toEqual([[undefined, 'local'], 'prop'])
+
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      ${statements}
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ message: 'prop' }, { expose: () => {} })
+    expect(bindings.inspect()).toEqual(expected[0])
+    expect(bindings.readProp()).toBe(expected[1])
+  })
+
+  test('reactive props keep nested and sibling class static block scopes separate', () => {
+    const statements = `
+      let before, inside, after, fromFunction, sibling
+      class Example {
+        static {
+          function nested() { var message = 'function'; return message }
+          before = message
+          class Inner { static { var message = 'inner'; inside = message } }
+          after = message
+          fromFunction = nested()
+        }
+        static { sibling = message }
+      }
+      function inspect() { return [before, inside, after, fromFunction, sibling, message] }
+    `
+    const native = new Function('message', `${statements}; return inspect()`)
+    expect(native('prop')).toEqual([
+      'prop',
+      'inner',
+      'prop',
+      'function',
+      'prop',
+      'prop',
+    ])
+
+    const { content } = compile(
+      `<script setup>
+      const { message } = defineProps(['message'])
+      ${statements}
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup({ message: 'prop' }, { expose: () => {} })
+    expect(bindings.inspect()).toEqual(native('prop'))
+  })
+
+  test('reactive props preserve var hoisting and lexical TDZ in class static blocks', () => {
+    const statements = `
+      let result
+      class Example {
+        static {
+          let beforeVar = message
+          let beforeLet
+          try { beforeLet = fallback } catch (error) {
+            beforeLet = error instanceof ReferenceError ? 'tdz' : 'other'
+          }
+          var message = 'local'
+          let fallback = 'lexical'
+          result = [beforeVar, beforeLet, message, fallback]
+        }
+      }
+      function inspect() { return [result, message, fallback] }
+    `
+    const native = new Function(
+      'message',
+      'fallback',
+      `${statements}; return inspect()`,
+    )
+    const expected = native('prop', 'default')
+    expect(expected).toEqual([
+      [undefined, 'tdz', 'local', 'lexical'],
+      'prop',
+      'default',
+    ])
+
+    const { content } = compile(
+      `<script setup>
+      const { message, fallback } = defineProps(['message', 'fallback'])
+      ${statements}
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup(
+      { message: 'prop', fallback: 'default' },
+      { expose: () => {} },
+    )
+    expect(bindings.inspect()).toEqual(expected)
+  })
+
+  test('named function expressions keep their name local to parameters and body', () => {
+    const { content } = compile(
+      `<script setup>
+      const { items } = defineProps(['items'])
+      const count = function items(n = items(0)) {
+        return n <= 0 ? 0 : 1 + items(n - 1)
+      }
+      const outer = () => items
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const props = { items: [] }
+    const bindings = component.setup(props, { expose: () => {} })
+    expect(bindings.count(3)).toBe(3)
+    expect(bindings.count()).toBe(0)
+    expect(bindings.outer()).toBe(props.items)
+  })
+
+  test('named class expressions scope their name to the superclass and body', () => {
+    const { content } = compile(
+      `<script setup>
+      const { items, fallback } = defineProps(['items', 'fallback'])
+      const C = class items extends function (fallback = items) {
+        this.value = fallback
+      } {
+        static self() { return items }
+        static prop = fallback
+      }
+      const outer = () => [items, fallback]
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const props = { items: [], fallback: 'prop' }
+    const bindings = component.setup(props, { expose: () => {} })
+    expect(new bindings.C().value).toBe(bindings.C)
+    expect(new bindings.C('local').value).toBe('local')
+    expect(bindings.C.self()).toBe(bindings.C)
+    expect(bindings.C.prop).toBe('prop')
+    expect(bindings.outer()).toEqual([props.items, props.fallback])
+  })
+
+  test('named class expressions preserve the class name TDZ', () => {
+    const { content } = compile(
+      `<script setup>
+      const { items } = defineProps(['items'])
+      const heritage = () => class items extends items.Base {}
+      const computedKey = () => class items { [items.name]() {} }
+      </script>`,
+      { inlineTemplate: false, genDefaultAs: '_sfc_' },
+    )
+    const component = new Function(`${content}; return _sfc_`)()
+    const bindings = component.setup(
+      { items: { Base: class {}, name: 'prop' } },
+      { expose: () => {} },
+    )
+    expect(bindings.heritage).toThrow(ReferenceError)
+    expect(bindings.computedKey).toThrow(ReferenceError)
+  })
+
+  test('named class expression decorators use the outer scope', () => {
+    const { content } = compile(
+      `<script setup>
+      const { items } = defineProps(['items'])
+      const C = @items class items {
+        static self() { return items }
+      }
+      const outer = () => items
+      </script>`,
+      {
+        babelParserPlugins: ['decorators'],
+        inlineTemplate: false,
+        genDefaultAs: '_sfc_',
+      },
+    )
+    expect(content).toMatch(`const C = @__props.items class items`)
+    expect(content).toMatch(`static self() { return items }`)
+    expect(content).toMatch(`() => __props.items`)
+
+    const { code } = transformSync(content, { target: 'es2022' })
+    const component = new Function(`${code}; return _sfc_`)()
+    const decorator = vi.fn()
+    const bindings = component.setup({ items: decorator }, { expose: () => {} })
+    expect(decorator).toHaveBeenCalledWith(
+      bindings.C,
+      expect.objectContaining({ kind: 'class' }),
+    )
+    expect(bindings.C.self()).toBe(bindings.C)
+    expect(bindings.outer()).toBe(decorator)
   })
 })

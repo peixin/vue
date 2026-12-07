@@ -29,9 +29,13 @@ export function processDefineModel(
   let modelName: string
   let options: Node | undefined
   const arg0 = node.arguments[0] && unwrapTSNode(node.arguments[0])
-  const hasName = arg0 && arg0.type === 'StringLiteral'
+  const hasName =
+    arg0 &&
+    (arg0.type === 'StringLiteral' ||
+      (arg0.type === 'TemplateLiteral' && arg0.expressions.length === 0))
   if (hasName) {
-    modelName = arg0.value
+    modelName =
+      arg0.type === 'StringLiteral' ? arg0.value : arg0.quasis[0].value.cooked!
     options = node.arguments[1]
   } else {
     modelName = 'modelValue'
@@ -114,7 +118,7 @@ export function processDefineModel(
   return true
 }
 
-export function genModelProps(ctx: ScriptCompileContext) {
+export function genModelProps(ctx: ScriptCompileContext): string | undefined {
   if (!ctx.hasDefineModelCall) return
 
   const isProd = !!ctx.options.isProd
@@ -143,9 +147,10 @@ export function genModelProps(ctx: ScriptCompileContext) {
         codegenOptions =
           `type: ${toRuntimeTypeString(runtimeTypes)}` +
           (skipCheck ? ', skipCheck: true' : '')
-      } else if (hasBoolean || (runtimeOptions && hasFunction)) {
+      } else if (hasBoolean || (runtimeOptions && hasFunction) || ctx.isCE) {
         // preserve types if contains boolean, or
-        // function w/ runtime options that may contain default
+        // function w/ runtime options that may contain default, or
+        // custom element which casts number attributes (#8989)
         codegenOptions = `type: ${toRuntimeTypeString(runtimeTypes)}`
       } else {
         // able to drop types in production

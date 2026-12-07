@@ -1,11 +1,17 @@
 import { type RawSourceMap, SourceMapConsumer } from 'source-map-js'
 import { parse as babelParse } from '@babel/parser'
 import {
+  type CompilerError,
+  NodeTypes,
+  createCompilerError,
+} from '@vue/compiler-core'
+import {
   type SFCTemplateCompileOptions,
   compileTemplate,
 } from '../src/compileTemplate'
 import { type SFCTemplateBlock, parse } from '../src/parse'
 import { compileScript } from '../src'
+import { getPositionInCode } from './utils'
 
 function compile(opts: Omit<SFCTemplateCompileOptions, 'id'>) {
   return compileTemplate({
@@ -155,6 +161,35 @@ test('source map', () => {
   expect(
     consumer.originalPositionFor(getPositionInCode(code, 'foobar')),
   ).toMatchObject(getPositionInCode(template.content, `foobar`))
+})
+
+test('source map: v-if generated comment should not have original position', () => {
+  const template = parse(
+    `
+      <template>
+        <div v-if="true"></div>
+      </template>
+    `,
+    { filename: 'example.vue', sourceMap: true },
+  ).descriptor.template!
+
+  const { code, map } = compile({
+    filename: 'example.vue',
+    source: template.content,
+  })
+
+  expect(map!.sources).toEqual([`example.vue`])
+  expect(map!.sourcesContent).toEqual([template.content])
+
+  const consumer = new SourceMapConsumer(map as RawSourceMap)
+  const commentNode = code.match(/_createCommentVNode\("v-if", true\)/)
+  expect(commentNode).not.toBeNull()
+  const commentPosition = getPositionInCode(code, commentNode![0])
+  const originalPosition = consumer.originalPositionFor(commentPosition)
+  // the comment node should not be mapped to the original source
+  expect(originalPosition.column).toBeNull()
+  expect(originalPosition.line).toBeNull()
+  expect(originalPosition.source).toBeNull()
 })
 
 test('should work w/ AST from descriptor', () => {
@@ -483,35 +518,80 @@ test('non-identifier expression in legacy filter syntax', () => {
   }).not.toThrow()
 })
 
-interface Pos {
-  line: number
-  column: number
-  name?: string
-}
+test('prefixing props edge case in inline mode', () => {
+  const src = `
+  <script setup lang="ts">
+    defineProps<{ Foo: { Bar: unknown } }>()
+  </script>
+  <template>
+    <Foo.Bar/>
+  </template>
+  `
+  const { descriptor } = parse(src)
+  const { content } = compileScript(descriptor, {
+    id: 'xxx',
+    inlineTemplate: true,
+  })
 
-function getPositionInCode(
-  code: string,
-  token: string,
-  expectName: string | boolean = false,
-): Pos {
-  const generatedOffset = code.indexOf(token)
-  let line = 1
-  let lastNewLinePos = -1
-  for (let i = 0; i < generatedOffset; i++) {
-    if (code.charCodeAt(i) === 10 /* newline char code */) {
-      line++
-      lastNewLinePos = i
-    }
-  }
-  const res: Pos = {
-    line,
-    column:
-      lastNewLinePos === -1
-        ? generatedOffset
-        : generatedOffset - lastNewLinePos - 1,
-  }
-  if (expectName) {
-    res.name = typeof expectName === 'string' ? expectName : token
-  }
-  return res
-}
+  expect(content).toMatchSnapshot()
+  expect(content).toMatch(`__props["Foo"]).Bar`)
+})
+
+test('calls user onWarn for warnings emitted by nodeTransforms', () => {
+  const warnings: CompilerError[] = []
+  const result = compile({
+    filename: 'example.vue',
+    source: `<div></div>`,
+    compilerOptions: {
+      onWarn: w => warnings.push(w),
+      nodeTransforms: [
+        (node, ctx) => {
+          if (node.type === NodeTypes.ROOT) {
+            ctx.onWarn(
+              createCompilerError(-1, node.loc, { [-1]: 'custom warning' }),
+            )
+          }
+        },
+      ],
+    },
+  })
+
+  expect(warnings).toHaveLength(1)
+  expect(warnings[0].message).toContain('custom warning')
+  expect(result.tips).toHaveLength(1)
+  expect(result.tips[0]).toContain('custom warning')
+})
+
+test('calls user onError for compiler errors', () => {
+  const errors: CompilerError[] = []
+  const result = compile({
+    filename: 'example.vue',
+    source: `<div v-if></div>`,
+    compilerOptions: {
+      onError: e => errors.push(e),
+    },
+  })
+
+  expect(errors).toHaveLength(1)
+  expect(result.errors).toEqual(errors)
+})
+
+test('calls user onError for errors when re-parsing a transformed AST', () => {
+  const template = parse(`<template><div id="a" id="b" /></template>`, {
+    filename: 'example.vue',
+  }).descriptor.template!
+  template.ast!.transformed = true
+
+  const errors: CompilerError[] = []
+  const result = compile({
+    filename: 'example.vue',
+    source: template.content,
+    ast: template.ast,
+    compilerOptions: {
+      onError: e => errors.push(e),
+    },
+  })
+
+  expect(errors).toHaveLength(1)
+  expect(result.errors).toEqual(errors)
+})

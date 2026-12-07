@@ -25,9 +25,7 @@ export const transformFilter: NodeTransform = (node, context) => {
     // filter rewrite is applied before expression transform so only
     // simple expressions are possible at this stage
     rewriteFilter(node.content, context)
-  }
-
-  if (node.type === NodeTypes.ELEMENT) {
+  } else if (node.type === NodeTypes.ELEMENT) {
     node.props.forEach((prop: AttributeNode | DirectiveNode) => {
       if (
         prop.type === NodeTypes.DIRECTIVE &&
@@ -50,7 +48,7 @@ function rewriteFilter(node: ExpressionNode, context: TransformContext) {
       if (child.type === NodeTypes.SIMPLE_EXPRESSION) {
         parseFilter(child, context)
       } else if (child.type === NodeTypes.COMPOUND_EXPRESSION) {
-        rewriteFilter(node, context)
+        rewriteFilter(child, context)
       } else if (child.type === NodeTypes.INTERPOLATION) {
         rewriteFilter(child.content, context)
       }

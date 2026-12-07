@@ -7,11 +7,16 @@ import {
   currentBlock,
   isBlockTreeEnabled,
   isSameVNodeType,
+  isVNode,
   normalizeVNode,
   openBlock,
 } from '../vnode'
 import { ShapeFlags, isArray, isFunction, toNumber } from '@vue/shared'
-import { type ComponentInternalInstance, handleSetupResult } from '../component'
+import {
+  type ComponentInternalInstance,
+  handleSetupResult,
+  unsetCurrentInstance,
+} from '../component'
 import type { Slots } from '../componentSlots'
 import {
   type ElementNamespace,
@@ -20,8 +25,14 @@ import {
   type RendererInternals,
   type RendererNode,
   type SetupRenderEffectFn,
+  queuePostRenderEffect,
+  resolveAsyncComponentPlaceholder,
 } from '../renderer'
-import { queuePostFlushCb } from '../scheduler'
+import {
+  type SchedulerJob,
+  SchedulerJobFlags,
+  queuePostFlushCb,
+} from '../scheduler'
 import { filterSingleRoot, updateHOCHostEl } from '../componentRenderUtils'
 import {
   assertNumber,
@@ -36,6 +47,10 @@ export interface SuspenseProps {
   onResolve?: () => void
   onPending?: () => void
   onFallback?: () => void
+  /**
+   * Switch to fallback content if it takes longer than `timeout` milliseconds to render the new default content.
+   * A `timeout` value of `0` will cause the fallback content to be displayed immediately when default content is replaced.
+   */
   timeout?: string | number
   /**
    * Allow suspense to be captured by parent suspense
@@ -53,7 +68,11 @@ let suspenseId = 0
 /**
  * For testing only
  */
-export const resetSuspenseId = () => (suspenseId = 0)
+export const resetSuspenseId = (): number => (suspenseId = 0)
+
+// set on an element whose enter the renderer skipped because it was mounted
+// off-dom while its boundary was pending; the boundary enters it on reveal
+export const deferredEnterKey: unique symbol = Symbol('_deferredEnter')
 
 // Suspense exposes a component-like API, and is treated like a component
 // in the compiler, but internally it's a special built-in type that hooks
@@ -77,7 +96,7 @@ export const SuspenseImpl = {
     optimized: boolean,
     // platform-specific impl passed from renderer
     rendererInternals: RendererInternals,
-  ) {
+  ): void {
     if (n1 == null) {
       mountSuspense(
         n2,
@@ -91,23 +110,39 @@ export const SuspenseImpl = {
         rendererInternals,
       )
     } else {
-      // #8678 if the current suspense needs to be patched and parentSuspense has
-      // not been resolved. this means that both the current suspense and parentSuspense
-      // need to be patched. because parentSuspense's pendingBranch includes the
-      // current suspense, it will be processed twice:
-      //  1. current patch
-      //  2. mounting along with the pendingBranch of parentSuspense
-      // it is necessary to skip the current patch to avoid multiple mounts
-      // of inner components.
+      const suspense = n1.suspense!
+      // #8678 while the parent is pending, a nested boundary in its new
+      // content is not patched (#10055), unless it shows its fallback: skipped
+      // there, it would keep a pending branch that is never revealed (#10415).
+      // One in the content the parent keeps on screen stays live, except for
+      // a root replacement, which would mount new content into it.
+      // Neither applies while the parent is hydrating: its pending branch is
+      // the adopted SSR DOM, never mounted again, so skipping leaves it stale.
       if (
         parentSuspense &&
         parentSuspense.deps > 0 &&
-        !n1.suspense!.isInFallback
+        !parentSuspense.isHydrating
       ) {
-        n2.suspense = n1.suspense!
-        n2.suspense.vnode = n2
-        n2.el = n1.el
-        return
+        const owner = suspense.parentComponent
+        const retained =
+          !!owner &&
+          owner.suspense === parentSuspense &&
+          owner.suspenseId !== parentSuspense.pendingId
+        if (
+          retained
+            ? // deps can outlive the pending branch: skip only while it exists
+              parentSuspense.pendingBranch &&
+              !isSameVNodeType(
+                n2.ssContent!,
+                (suspense.pendingBranch || suspense.activeBranch)!,
+              )
+            : !suspense.isInFallback
+        ) {
+          n2.suspense = suspense
+          suspense.vnode = n2
+          n2.el = n1.el
+          return
+        }
       }
       patchSuspense(
         n1,
@@ -122,9 +157,8 @@ export const SuspenseImpl = {
       )
     }
   },
-  hydrate: hydrateSuspense,
-  create: createSuspenseBoundary,
-  normalize: normalizeSuspenseChildren,
+  hydrate: hydrateSuspense as typeof hydrateSuspense,
+  normalize: normalizeSuspenseChildren as typeof normalizeSuspenseChildren,
 }
 
 // Force-casted public typing for h and TSX props inference
@@ -148,6 +182,53 @@ function triggerEvent(
   const eventListener = vnode.props && vnode.props[name]
   if (isFunction(eventListener)) {
     eventListener()
+  }
+}
+
+// the enter of content mounted while the boundary was pending waits for the
+// reveal. the move enters the branch root; what sits inside an element is
+// entered here: beforeEnter right before the branch moves into the document,
+// enter in the post flush ahead of the buffered jobs, so the transition still
+// sees the mount as its appear
+function enterDeferred(branch: VNode): void {
+  const enters: Function[] = []
+  collectDeferredEnters(branch, enters, true)
+  if (enters.length) {
+    queuePostFlushCb(enters)
+  }
+}
+
+function collectDeferredEnters(
+  vnode: VNode,
+  enters: Function[],
+  isRoot: boolean,
+): void {
+  const { el, transition, children, shapeFlag } = vnode
+  if (shapeFlag & ShapeFlags.COMPONENT) {
+    collectDeferredEnters(vnode.component!.subTree, enters, isRoot)
+    return
+  }
+  // a nested boundary enters its own content; teleported content was not
+  // held back with the branch
+  if (shapeFlag & (ShapeFlags.SUSPENSE | ShapeFlags.TELEPORT)) {
+    return
+  }
+  if (shapeFlag & ShapeFlags.ELEMENT) {
+    // in production a block patch leaves no `el` on the static elements it
+    // skips over; their children are still patched
+    if (!isRoot && el && el[deferredEnterKey]) {
+      el[deferredEnterKey] = undefined
+      if (transition && !transition.persisted) {
+        transition.beforeEnter(el)
+        enters.push(() => transition.enter(el))
+      }
+    }
+    isRoot = false
+  }
+  if (shapeFlag & ShapeFlags.ARRAY_CHILDREN) {
+    for (let i = 0; i < (children as VNode[]).length; i++) {
+      collectDeferredEnters((children as VNode[])[i], enters, isRoot)
+    }
   }
 }
 
@@ -236,12 +317,16 @@ function patchSuspense(
   const { activeBranch, pendingBranch, isInFallback, isHydrating } = suspense
   if (pendingBranch) {
     suspense.pendingBranch = newBranch
-    if (isSameVNodeType(newBranch, pendingBranch)) {
+    if (isSameVNodeType(pendingBranch, newBranch)) {
       // same root type but content may have changed.
+      // hold the boundary pending across the patch: a nested branch that
+      // resolves in here must not resolve it before later siblings register.
+      suspense.deps++
       patch(
         pendingBranch,
         newBranch,
-        suspense.hiddenContainer,
+        // a hydrating pending branch is adopted SSR DOM, already in place
+        isHydrating ? container : suspense.hiddenContainer,
         null,
         parentComponent,
         suspense,
@@ -249,6 +334,7 @@ function patchSuspense(
         slotScopeIds,
         optimized,
       )
+      suspense.deps--
       if (suspense.deps <= 0) {
         suspense.resolve()
       } else if (isInFallback) {
@@ -258,7 +344,13 @@ function patchSuspense(
         // because we aren't actually showing a fallback content when
         // patchSuspense is called. In such case, patch of fallback content
         // should be no op
-        if (!isHydrating) {
+        // The same applies while the fallback mount is deferred to the leaving
+        // branch's afterLeave (out-in transition): activeBranch is still the
+        // leaving content, not the fallback. Patching it with the fallback here
+        // would hijack activeBranch, and resolve() would then attach the
+        // content move to an afterLeave that never fires, permanently dropping
+        // the resolved branch.
+        if (!isHydrating && !suspense.isFallbackMountPending) {
           patch(
             activeBranch,
             newFallback,
@@ -288,8 +380,7 @@ function patchSuspense(
       }
       // reset suspense state
       suspense.deps = 0
-      // discard effects from pending branch
-      suspense.effects.length = 0
+      discardEffects(suspense)
       // discard previous container
       suspense.hiddenContainer = createElement('div')
 
@@ -308,7 +399,9 @@ function patchSuspense(
         )
         if (suspense.deps <= 0) {
           suspense.resolve()
-        } else {
+        } else if (!suspense.isFallbackMountPending) {
+          // while the fallback mount is deferred to the leaving branch's
+          // afterLeave, activeBranch is still the leaving content — see above
           patch(
             activeBranch,
             newFallback,
@@ -322,7 +415,7 @@ function patchSuspense(
           )
           setActiveBranch(suspense, newFallback)
         }
-      } else if (activeBranch && isSameVNodeType(newBranch, activeBranch)) {
+      } else if (activeBranch && isSameVNodeType(activeBranch, newBranch)) {
         // toggled "back" to current active branch
         patch(
           activeBranch,
@@ -337,6 +430,13 @@ function patchSuspense(
         )
         // force resolve
         suspense.resolve(true)
+        // the patch above may have mounted async deps, which registered under
+        // the pending cycle the forced resolve just discarded. invalidate that
+        // cycle so they take the plain render path instead of resolving a
+        // boundary that has no pending branch, and so a leftover dep can't
+        // hold back the next root switch
+        suspense.pendingId = suspenseId++
+        suspense.deps = 0
       } else {
         // switched to a 3rd branch
         patch(
@@ -356,7 +456,7 @@ function patchSuspense(
       }
     }
   } else {
-    if (activeBranch && isSameVNodeType(newBranch, activeBranch)) {
+    if (activeBranch && isSameVNodeType(activeBranch, newBranch)) {
       // root did not change, just normal patch
       patch(
         activeBranch,
@@ -376,11 +476,7 @@ function patchSuspense(
       triggerEvent(n2, 'onPending')
       // mount pending branch in off-dom container
       suspense.pendingBranch = newBranch
-      if (newBranch.shapeFlag & ShapeFlags.COMPONENT_KEPT_ALIVE) {
-        suspense.pendingId = newBranch.component!.suspenseId!
-      } else {
-        suspense.pendingId = suspenseId++
-      }
+      suspense.pendingId = suspenseId++
       patch(
         null,
         newBranch,
@@ -396,12 +492,13 @@ function patchSuspense(
         // incoming branch has no async deps, resolve now.
         suspense.resolve()
       } else {
-        const { timeout, pendingId } = suspense
+        const { timeout } = suspense
         if (timeout > 0) {
-          setTimeout(() => {
-            if (suspense.pendingId === pendingId) {
-              suspense.fallback(newFallback)
-            }
+          // the timer belongs to the pending round, not to the pending branch:
+          // another root switch while pending keeps it counting
+          suspense.timeoutTimer = setTimeout(() => {
+            suspense.timeoutTimer = undefined
+            suspense.fallback(suspense.vnode.ssFallback!)
           }, timeout)
         } else if (timeout === 0) {
           suspense.fallback(newFallback)
@@ -419,10 +516,12 @@ export interface SuspenseBoundary {
   container: RendererElement
   hiddenContainer: RendererElement
   activeBranch: VNode | null
+  isFallbackMountPending: boolean
   pendingBranch: VNode | null
   deps: number
   pendingId: number
   timeout: number
+  timeoutTimer: ReturnType<typeof setTimeout> | undefined
   isInFallback: boolean
   isHydrating: boolean
   isUnmounted: boolean
@@ -439,6 +538,7 @@ export interface SuspenseBoundary {
     instance: ComponentInternalInstance,
     setupRenderEffect: SetupRenderEffectFn,
     optimized: boolean,
+    namespace: ElementNamespace,
   ): void
   unmount(parentSuspense: SuspenseBoundary | null, doRemove?: boolean): void
 }
@@ -458,7 +558,7 @@ function createSuspenseBoundary(
   rendererInternals: RendererInternals,
   isHydrating = false,
 ): SuspenseBoundary {
-  /* istanbul ignore if */
+  /* v8 ignore start */
   if (__DEV__ && !__TEST__ && !hasWarned) {
     hasWarned = true
     // @ts-expect-error `console.info` cannot be null error
@@ -467,6 +567,7 @@ function createSuspenseBoundary(
       `<Suspense> is an experimental feature and its API will likely change.`,
     )
   }
+  /* v8 ignore stop */
 
   const {
     p: patch,
@@ -502,7 +603,9 @@ function createSuspenseBoundary(
     deps: 0,
     pendingId: suspenseId++,
     timeout: typeof timeout === 'number' ? timeout : -1,
+    timeoutTimer: undefined,
     activeBranch: null,
+    isFallbackMountPending: false,
     pendingBranch: null,
     isInFallback: !isHydrating,
     isHydrating,
@@ -530,7 +633,15 @@ function createSuspenseBoundary(
         effects,
         parentComponent,
         container,
+        isInFallback,
       } = suspense
+
+      // a pending ancestor takes the buffered effects and flushes them when it
+      // reveals its branch
+      let pendingAncestor = suspense.parent
+      while (pendingAncestor && !pendingAncestor.pendingBranch) {
+        pendingAncestor = pendingAncestor.parent
+      }
 
       // if there's a transition happening we need to wait it to finish.
       let delayEnter: boolean | null = false
@@ -541,21 +652,45 @@ function createSuspenseBoundary(
           activeBranch &&
           pendingBranch!.transition &&
           pendingBranch!.transition.mode === 'out-in'
+        let hasUpdatedAnchor = false
         if (delayEnter) {
           activeBranch!.transition!.afterLeave = () => {
-            if (pendingId === suspense.pendingId) {
+            // the leave is not cancelled when the boundary gets unmounted in
+            // the meantime: the branch is gone, don't bring its DOM back
+            if (pendingId === suspense.pendingId && !suspense.isUnmounted) {
+              enterDeferred(pendingBranch!)
               move(
                 pendingBranch!,
                 container,
-                anchor === initialAnchor ? next(activeBranch!) : anchor,
+                anchor === initialAnchor && !hasUpdatedAnchor
+                  ? next(activeBranch!)
+                  : anchor,
                 MoveType.ENTER,
               )
-              queuePostFlushCb(effects)
+              // still behind the ancestor that took the effects: they run
+              // when it reveals the branch, not here
+              let hidden = false
+              if (pendingAncestor) {
+                let top = container
+                let parent
+                while ((parent = parentNode(top))) top = parent
+                hidden = top === pendingAncestor.hiddenContainer
+              }
+              if (!hidden) {
+                queuePostFlushCb(effects)
+              }
+              // clear el reference from fallback vnode to allow GC after transition
+              if (isInFallback && vnode.ssFallback) {
+                vnode.ssFallback.el = null
+              }
             }
           }
         }
         // unmount current active tree
-        if (activeBranch) {
+        // #7966 when Suspense is wrapped in Transition, fallback may wait for
+        // afterLeave before mounting. In that window, activeBranch is still the
+        // leaving content, so avoid unmounting it again during resolve.
+        if (activeBranch && !suspense.isFallbackMountPending) {
           // if the fallback tree was mounted, it may have been moved
           // as part of a parent suspense. get the latest anchor for insertion
           // #8105 if `delayEnter` is true, it means that the mounting of
@@ -566,37 +701,56 @@ function createSuspenseBoundary(
           // (got `pendingBranch.el`).
           // Therefore, after the mounting of activeBranch is completed,
           // it is necessary to get the latest anchor.
-          if (parentNode(activeBranch.el!) !== suspense.hiddenContainer) {
+          if (
+            parentNode(
+              activeBranch.el ||
+                resolveAsyncComponentPlaceholder(activeBranch)!,
+            ) === container
+          ) {
             anchor = next(activeBranch)
+            hasUpdatedAnchor = true
           }
           unmount(activeBranch, parentComponent, suspense, true)
+          // clear el reference from fallback vnode to allow GC
+          if (!delayEnter && isInFallback && vnode.ssFallback) {
+            queuePostRenderEffect(() => (vnode.ssFallback!.el = null), suspense)
+          }
         }
         if (!delayEnter) {
           // move content from off-dom container to actual container
+          enterDeferred(pendingBranch!)
           move(pendingBranch!, container, anchor, MoveType.ENTER)
         }
       }
 
+      clearTimeout(suspense.timeoutTimer)
+      suspense.timeoutTimer = undefined
+      suspense.isFallbackMountPending = false
       setActiveBranch(suspense, pendingBranch!)
       suspense.pendingBranch = null
       suspense.isInFallback = false
 
-      // flush buffered effects
-      // check if there is a pending parent suspense
-      let parent = suspense.parent
-      let hasUnresolvedAncestor = false
-      while (parent) {
-        if (parent.pendingBranch) {
-          // found a pending parent suspense, merge buffered post jobs
-          // into that parent
-          parent.effects.push(...effects)
-          hasUnresolvedAncestor = true
-          break
+      // a retained async dep only waits for this boundary to resolve: its
+      // recovery must not ride on a pending ancestor or on the transition
+      let kept = 0
+      for (let i = 0; i < effects.length; i++) {
+        const effect = effects[i] as SchedulerJob
+        if (effect.flags! & SchedulerJobFlags.FLUSH_ON_SUSPENSE_RESOLVE) {
+          queuePostFlushCb(effect)
+        } else {
+          effects[kept++] = effect
         }
-        parent = parent.parent
       }
-      // no pending parent suspense nor transition, flush all jobs
-      if (!hasUnresolvedAncestor && !delayEnter) {
+      effects.length = kept
+
+      // flush buffered effects
+      if (pendingAncestor) {
+        // merge buffered post jobs into the pending ancestor
+        for (let i = 0; i < effects.length; i++) {
+          pendingAncestor.effects.push(effects[i])
+        }
+      } else if (!delayEnter) {
+        // no pending parent suspense nor transition, flush all jobs
         queuePostFlushCb(effects)
       }
       suspense.effects = []
@@ -608,6 +762,7 @@ function createSuspenseBoundary(
           parentSuspense.pendingBranch &&
           parentSuspenseId === parentSuspense.pendingId
         ) {
+          parentSuspenseId = undefined
           parentSuspense.deps--
           if (parentSuspense.deps === 0 && !sync) {
             parentSuspense.resolve()
@@ -620,7 +775,10 @@ function createSuspenseBoundary(
     },
 
     fallback(fallbackVNode) {
-      if (!suspense.pendingBranch) {
+      // the fallback is requested asynchronously (by the `timeout` timer), so
+      // the boundary may already be unmounted when we get here. the container
+      // is no longer ours in that case.
+      if (suspense.isUnmounted || !suspense.pendingBranch) {
         return
       }
 
@@ -632,13 +790,20 @@ function createSuspenseBoundary(
 
       const anchor = next(activeBranch!)
       const mountFallback = () => {
-        if (!suspense.isInFallback) {
+        suspense.isFallbackMountPending = false
+        // this may run later via `afterLeave`, which is not cancelled when the
+        // branch gets unmounted in the meantime.
+        if (suspense.isUnmounted || !suspense.isInFallback) {
           return
         }
+        // a parent update may have produced a newer fallback vnode while the
+        // mount was deferred (its patch is skipped during that window), so
+        // mount the latest one
+        const latestFallback = suspense.vnode.ssFallback!
         // mount the fallback tree
         patch(
           null,
-          fallbackVNode,
+          latestFallback,
           container,
           anchor,
           parentComponent,
@@ -647,12 +812,13 @@ function createSuspenseBoundary(
           slotScopeIds,
           optimized,
         )
-        setActiveBranch(suspense, fallbackVNode)
+        setActiveBranch(suspense, latestFallback)
       }
 
       const delayEnter =
         fallbackVNode.transition && fallbackVNode.transition.mode === 'out-in'
       if (delayEnter) {
+        suspense.isFallbackMountPending = true
         activeBranch!.transition!.afterLeave = mountFallback
       }
       suspense.isInFallback = true
@@ -680,62 +846,116 @@ function createSuspenseBoundary(
       return suspense.activeBranch && next(suspense.activeBranch)
     },
 
-    registerDep(instance, setupRenderEffect, optimized) {
+    // `namespace` intentionally shadows the boundary's own: the dep must be
+    // mounted with the namespace of the position it was rendered at, which can
+    // differ from the boundary's (e.g. a component nested inside an <svg>).
+    registerDep(instance, setupRenderEffect, optimized, namespace) {
       const isInPendingSuspense = !!suspense.pendingBranch
       if (isInPendingSuspense) {
         suspense.deps++
       }
       const hydratedEl = instance.vnode.el
+      // retry from this component
+      const render = (asyncSetupResult: unknown) => {
+        instance.asyncResolved = true
+        const { vnode } = instance
+        if (__DEV__) {
+          pushWarningContext(vnode)
+        }
+        handleSetupResult(instance, asyncSetupResult, false)
+        if (hydratedEl) {
+          // vnode may have been replaced if an update happened before the
+          // async dep is resolved.
+          vnode.el = hydratedEl
+        }
+        const placeholder = !hydratedEl && instance.subTree.el
+        setupRenderEffect(
+          instance,
+          vnode,
+          // component may have been moved before resolve.
+          // if this is not a hydration, instance.subTree will be the comment
+          // placeholder.
+          parentNode(hydratedEl || instance.subTree.el!)!,
+          // anchor will not be used if this is hydration, so only need to
+          // consider the comment placeholder case.
+          hydratedEl ? null : next(instance.subTree),
+          suspense,
+          namespace,
+          optimized,
+        )
+        if (placeholder) {
+          // clean up placeholder reference
+          vnode.placeholder = null
+          remove(placeholder)
+        }
+        updateHOCHostEl(instance, vnode.el)
+        if (__DEV__) {
+          popWarningContext()
+        }
+      }
       instance
         .asyncDep!.catch(err => {
-          handleError(err, instance, ErrorCodes.SETUP_FUNCTION)
+          // an unmounted component has no setup outcome to report. check the
+          // scope: `isUnmounted` is deferred while the boundary is pending.
+          if (instance.scope.active) {
+            // don't rethrow in dev: the dep must still be released below
+            handleError(err, instance, ErrorCodes.SETUP_FUNCTION, false, true)
+          }
+          // a failed setup renders nothing instead of its template
+          return () => null
         })
         .then(asyncSetupResult => {
-          // retry when the setup() promise resolves.
           // component may have been unmounted before resolve.
-          if (
-            instance.isUnmounted ||
-            suspense.isUnmounted ||
-            suspense.pendingId !== instance.suspenseId
-          ) {
+          if (instance.isUnmounted || suspense.isUnmounted) {
             return
           }
-          // retry from this component
-          instance.asyncResolved = true
-          const { vnode } = instance
-          if (__DEV__) {
-            pushWarningContext(vnode)
+          // the dep is only counted while the pending cycle it registered
+          // under is still current. a toggle discards that cycle, but the
+          // instance can outlive it: kept alive, or in the branch that stayed
+          // active. it still needs its render, or it would stay unresolved.
+          const isPendingDep =
+            isInPendingSuspense && suspense.pendingId === instance.suspenseId
+          // withAsyncContext defers cleanup to a later microtask, so currentInstance may
+          // still be set when Suspense re-enters another component's render path.
+          // Clear it first.
+          unsetCurrentInstance()
+          // The scope is stopped synchronously on unmount, while `isUnmounted`
+          // is deferred until the boundary resolves. Skip rendering but still
+          // release the dep so the boundary can resolve.
+          if (!instance.scope.active) {
+            if (isPendingDep && --suspense.deps === 0) {
+              suspense.resolve()
+            }
+            return
           }
-          handleSetupResult(instance, asyncSetupResult, false)
-          if (hydratedEl) {
-            // vnode may have been replaced if an update happened before the
-            // async dep is resolved.
-            vnode.el = hydratedEl
+          if (!isPendingDep && suspense.pendingBranch) {
+            // the boundary is pending on another cycle. async children this
+            // render mounts would register as deps of that cycle and could
+            // hold it back, so hold the render until the boundary has resolved.
+            // the job survives a discard of that cycle and re-parks itself
+            // while a newer one is pending.
+            const job: SchedulerJob = () => {
+              if (
+                instance.isUnmounted ||
+                suspense.isUnmounted ||
+                !instance.scope.active
+              ) {
+                return
+              }
+              if (suspense.pendingBranch) {
+                queueEffectWithSuspense(job, suspense)
+              } else {
+                render(asyncSetupResult)
+              }
+            }
+            job.flags =
+              SchedulerJobFlags.REQUEUE_ON_SUSPENSE_DISCARD |
+              SchedulerJobFlags.FLUSH_ON_SUSPENSE_RESOLVE
+            queueEffectWithSuspense(job, suspense)
+            return
           }
-          const placeholder = !hydratedEl && instance.subTree.el
-          setupRenderEffect(
-            instance,
-            vnode,
-            // component may have been moved before resolve.
-            // if this is not a hydration, instance.subTree will be the comment
-            // placeholder.
-            parentNode(hydratedEl || instance.subTree.el!)!,
-            // anchor will not be used if this is hydration, so only need to
-            // consider the comment placeholder case.
-            hydratedEl ? null : next(instance.subTree),
-            suspense,
-            namespace,
-            optimized,
-          )
-          if (placeholder) {
-            remove(placeholder)
-          }
-          updateHOCHostEl(instance, vnode.el)
-          if (__DEV__) {
-            popWarningContext()
-          }
-          // only decrease deps count if suspense is not already resolved
-          if (isInPendingSuspense && --suspense.deps === 0) {
+          render(asyncSetupResult)
+          if (isPendingDep && --suspense.deps === 0) {
             suspense.resolve()
           }
         })
@@ -743,6 +963,24 @@ function createSuspenseBoundary(
 
     unmount(parentSuspense, doRemove) {
       suspense.isUnmounted = true
+      clearTimeout(suspense.timeoutTimer)
+      suspense.timeoutTimer = undefined
+      // release the dep on the pending parent, after the flush so that async
+      // deps patched in by the same update are registered first
+      if (parentSuspenseId !== undefined) {
+        const parent = suspense.parent!
+        const pendingId = parentSuspenseId
+        parentSuspenseId = undefined
+        queuePostFlushCb(() => {
+          if (
+            parent.pendingId === pendingId &&
+            !parent.isUnmounted &&
+            --parent.deps === 0
+          ) {
+            parent.resolve()
+          }
+        })
+      }
       if (suspense.activeBranch) {
         unmount(
           suspense.activeBranch,
@@ -752,12 +990,10 @@ function createSuspenseBoundary(
         )
       }
       if (suspense.pendingBranch) {
-        unmount(
-          suspense.pendingBranch,
-          parentComponent,
-          parentSuspense,
-          doRemove,
-        )
+        // the branch was never revealed: its unmount post jobs are discarded
+        // with the buffered mount ones, as on a discard before resolve
+        unmount(suspense.pendingBranch, parentComponent, suspense, doRemove)
+        discardEffects(suspense)
       }
     },
   }
@@ -817,7 +1053,7 @@ function hydrateSuspense(
   return result
 }
 
-function normalizeSuspenseChildren(vnode: VNode) {
+function normalizeSuspenseChildren(vnode: VNode): void {
   const { shapeFlag, children } = vnode
   const isSlotChildren = shapeFlag & ShapeFlags.SLOTS_CHILDREN
   vnode.ssContent = normalizeSuspenseSlot(
@@ -851,7 +1087,16 @@ function normalizeSuspenseSlot(s: any) {
     if (
       __DEV__ &&
       !singleChild &&
-      s.filter(child => child !== NULL_DYNAMIC_COMPONENT).length > 0
+      s.some(
+        child =>
+          child !== NULL_DYNAMIC_COMPONENT &&
+          // a comment is no root, e.g. the one a null dynamic component renders
+          !(
+            isVNode(child) &&
+            child.type === Comment &&
+            child.children !== 'v-if'
+          ),
+      )
     ) {
       warn(`<Suspense> slots expect a single root node.`)
     }
@@ -862,6 +1107,17 @@ function normalizeSuspenseSlot(s: any) {
     s.dynamicChildren = block.filter(c => c !== s)
   }
   return s
+}
+
+function discardEffects(suspense: SuspenseBoundary) {
+  const { effects } = suspense
+  for (let i = 0; i < effects.length; i++) {
+    const effect = effects[i] as SchedulerJob
+    if (effect.flags! & SchedulerJobFlags.REQUEUE_ON_SUSPENSE_DISCARD) {
+      queuePostFlushCb(effect)
+    }
+  }
+  effects.length = 0
 }
 
 export function queueEffectWithSuspense(

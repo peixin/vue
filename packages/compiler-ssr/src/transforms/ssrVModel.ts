@@ -5,6 +5,7 @@ import {
   type ExpressionNode,
   NodeTypes,
   type PlainElementNode,
+  type TemplateChildNode,
   createCallExpression,
   createConditionalExpression,
   createDOMCompilerError,
@@ -21,7 +22,7 @@ import {
   SSR_LOOSE_EQUAL,
   SSR_RENDER_DYNAMIC_MODEL,
 } from '../runtimeHelpers'
-import type { DirectiveTransformResult } from 'packages/compiler-core/src/transform'
+import type { DirectiveTransformResult } from '../../../compiler-core/src/transform'
 
 export const ssrTransformModel: DirectiveTransform = (dir, node, context) => {
   const model = dir.exp!
@@ -36,6 +37,18 @@ export const ssrTransformModel: DirectiveTransform = (dir, node, context) => {
         ),
       )
     }
+  }
+
+  const processSelectChildren = (children: TemplateChildNode[]) => {
+    children.forEach(child => {
+      if (child.type === NodeTypes.ELEMENT) {
+        processOption(child as PlainElementNode)
+      } else if (child.type === NodeTypes.FOR) {
+        processSelectChildren(child.children)
+      } else if (child.type === NodeTypes.IF) {
+        child.branches.forEach(b => processSelectChildren(b.children))
+      }
+    })
   }
 
   function processOption(plainNode: PlainElementNode) {
@@ -64,29 +77,37 @@ export const ssrTransformModel: DirectiveTransform = (dir, node, context) => {
         )
       }
     } else if (plainNode.tag === 'optgroup') {
-      plainNode.children.forEach(option =>
-        processOption(option as PlainElementNode),
-      )
+      processSelectChildren(plainNode.children)
     }
   }
 
   if (node.tagType === ElementTypes.ELEMENT) {
     const res: DirectiveTransformResult = { props: [] }
-    const defaultProps = [
-      // default value binding for text type inputs
-      createObjectProperty(`value`, model),
-    ]
-    if (node.tag === 'input') {
+    // custom elements are bound like <input> on the client (see
+    // compiler-dom's transformModel), so mirror that here
+    if (node.tag === 'input' || context.isCustomElement(node.tag)) {
+      const defaultProps = [
+        // default value binding for text type inputs
+        createObjectProperty(`value`, model),
+      ]
       const type = findProp(node, 'type')
       if (type) {
-        const value = findValueBinding(node)
+        const value = findValueBinding(node, 'undefined')
+        const modelArgs = [model, value]
+        const trueValueBinding = findProp(node, 'true-value')
+        if (trueValueBinding) {
+          modelArgs.push(
+            trueValueBinding.type === NodeTypes.ATTRIBUTE
+              ? createSimpleExpression(trueValueBinding.value!.content, true)
+              : trueValueBinding.exp!,
+          )
+        }
         if (type.type === NodeTypes.DIRECTIVE) {
           // dynamic type
           res.ssrTagParts = [
             createCallExpression(context.helper(SSR_RENDER_DYNAMIC_MODEL), [
               type.exp!,
-              model,
-              value,
+              ...modelArgs,
             ]),
           ]
         } else if (type.value) {
@@ -104,36 +125,12 @@ export const ssrTransformModel: DirectiveTransform = (dir, node, context) => {
               ]
               break
             case 'checkbox':
-              const trueValueBinding = findProp(node, 'true-value')
-              if (trueValueBinding) {
-                const trueValue =
-                  trueValueBinding.type === NodeTypes.ATTRIBUTE
-                    ? JSON.stringify(trueValueBinding.value!.content)
-                    : trueValueBinding.exp!
-                res.props = [
-                  createObjectProperty(
-                    `checked`,
-                    createCallExpression(context.helper(SSR_LOOSE_EQUAL), [
-                      model,
-                      trueValue,
-                    ]),
-                  ),
-                ]
-              } else {
-                res.props = [
-                  createObjectProperty(
-                    `checked`,
-                    createConditionalExpression(
-                      createCallExpression(`Array.isArray`, [model]),
-                      createCallExpression(context.helper(SSR_LOOSE_CONTAIN), [
-                        model,
-                        value,
-                      ]),
-                      model,
-                    ),
-                  ),
-                ]
-              }
+              res.ssrTagParts = [
+                createCallExpression(context.helper(SSR_RENDER_DYNAMIC_MODEL), [
+                  createSimpleExpression('checkbox', true),
+                  ...modelArgs,
+                ]),
+              ]
               break
             case 'file':
               context.onError(
@@ -162,11 +159,7 @@ export const ssrTransformModel: DirectiveTransform = (dir, node, context) => {
       checkDuplicatedValue()
       node.children = [createInterpolation(model, model.loc)]
     } else if (node.tag === 'select') {
-      node.children.forEach(child => {
-        if (child.type === NodeTypes.ELEMENT) {
-          processOption(child as PlainElementNode)
-        }
-      })
+      processSelectChildren(node.children)
     } else {
       context.onError(
         createDOMCompilerError(
@@ -183,11 +176,14 @@ export const ssrTransformModel: DirectiveTransform = (dir, node, context) => {
   }
 }
 
-function findValueBinding(node: PlainElementNode): ExpressionNode {
+function findValueBinding(
+  node: PlainElementNode,
+  defaultValue = 'null',
+): ExpressionNode {
   const valueBinding = findProp(node, 'value')
   return valueBinding
     ? valueBinding.type === NodeTypes.DIRECTIVE
       ? valueBinding.exp!
       : createSimpleExpression(valueBinding.value!.content, true)
-    : createSimpleExpression(`null`, false)
+    : createSimpleExpression(defaultValue, false)
 }

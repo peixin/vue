@@ -5,11 +5,15 @@ import {
   createVNode,
   ssrContextKey,
   ssrUtils,
-} from 'vue'
+} from '@vue/runtime-dom'
 import { isPromise, isString } from '@vue/shared'
 import { type SSRBuffer, type SSRContext, renderComponentVNode } from './render'
 import type { Readable, Writable } from 'node:stream'
-import { resolveTeleports } from './renderToString'
+import {
+  cleanupFailedRender,
+  resolveTeleports,
+  stopWatchers,
+} from './renderToString'
 
 const { isVNode } = ssrUtils
 
@@ -73,17 +77,20 @@ export function renderToSimpleStream<T extends SimpleReadable>(
   // provide the ssr context to the tree
   input.provide(ssrContextKey, context)
 
+  let buffer: SSRBuffer | undefined
   Promise.resolve(renderComponentVNode(vnode))
-    .then(buffer => unrollBuffer(buffer, stream))
+    .then(b => unrollBuffer((buffer = b), stream))
     .then(() => resolveTeleports(context))
-    .then(() => {
-      if (context.__watcherHandles) {
-        for (const unwatch of context.__watcherHandles) {
-          unwatch()
-        }
-      }
-    })
-    .then(() => stream.push(null))
+    .then(
+      () => {
+        stopWatchers(context)
+        stream.push(null)
+      },
+      error => {
+        cleanupFailedRender(buffer, context)
+        throw error
+      },
+    )
     .catch(error => {
       stream.destroy(error)
     })
@@ -125,9 +132,9 @@ export function renderToNodeStream(
 
 export function pipeToNodeWritable(
   input: App | VNode,
-  context: SSRContext = {},
+  context: SSRContext | undefined = {},
   writable: Writable,
-) {
+): void {
   renderToSimpleStream(input, context, {
     push(content) {
       if (content != null) {
@@ -181,7 +188,7 @@ export function renderToWebStream(
 
 export function pipeToWebWritable(
   input: App | VNode,
-  context: SSRContext = {},
+  context: SSRContext | undefined = {},
   writable: WritableStream,
 ): void {
   const writer = writable.getWriter()
